@@ -456,6 +456,24 @@ class WitnessGateway:
             self._epoch_index += 1
             return anchor
 
+    def emit_close_receipt(self, summary: Mapping[str, Any] | None = None) -> Receipt:
+        """Emit mandatory run_closed receipt and final heartbeat without direct anchoring.
+
+        Used when an out-of-band WatchdogDaemon performs epoch anchoring and lease closure.
+        """
+        with self._lock:
+            now = self.clock()
+            receipt = self._record_event_locked(
+                tool_name="run_closed",
+                decision="ALLOW",
+                reason="run_closed",
+                payload_data={"summary": dict(summary) if summary else {}, "event": "run_closed"},
+                now=now,
+            )
+            self._closed = True
+        self.emit_heartbeat(now=now)
+        return receipt
+
     def close_run(self, summary: Mapping[str, Any] | None = None) -> tuple[Receipt, EpochAnchor]:
         """Emit mandatory run_closed receipt, final heartbeat, and final anchored epoch."""
         with self._lock:

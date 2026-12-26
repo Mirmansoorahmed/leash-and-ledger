@@ -12,6 +12,7 @@ authors = [{ name = "Mir Mansoor Ahmed", email = "mirmansoor7@gmail.com" }]
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=43.0.0",
+    "web3>=7.0.0",
 ]
 
 [project.optional-dependencies]

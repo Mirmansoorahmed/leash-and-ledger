@@ -17,6 +17,12 @@ from witnessed_lease.crypto import (
     decrypt_payload,
     encrypt_payload,
 )
+from witnessed_lease.evm_backend import (
+    EvmLeaseRegistryBackend,
+    GasRecord,
+    deploy_registry,
+    lease_id_to_bytes32,
+)
 from witnessed_lease.gateway import GatewayConfig, WitnessClient, WitnessGateway
 from witnessed_lease.lease import (
     LeaseVerificationError,
@@ -50,13 +56,16 @@ from witnessed_lease.verifier import (
     VerificationVerdict,
     verify_run,
 )
+from witnessed_lease.watchdog import WatchdogDaemon, WatchdogTick
 
 __all__ = [
     "AnchorBackend",
     "CommitmentMismatchError",
     "EncryptedPayload",
     "EpochAnchor",
+    "EvmLeaseRegistryBackend",
     "GENESIS_HASH",
+    "GasRecord",
     "GatewayConfig",
     "Heartbeat",
     "KeyErasedError",
@@ -77,13 +86,17 @@ __all__ = [
     "TransparencyLogBackend",
     "VerificationReport",
     "VerificationVerdict",
+    "WatchdogDaemon",
+    "WatchdogTick",
     "WitnessClient",
     "WitnessGateway",
     "canonical_json",
     "compute_directory_hash",
     "decrypt_payload",
+    "deploy_registry",
     "encrypt_payload",
     "generate_ed25519_keypair",
+    "lease_id_to_bytes32",
     "run_in_sandbox",
     "run_scheduled_lease",
     "sign_lease",

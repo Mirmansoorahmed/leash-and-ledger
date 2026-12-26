@@ -139,6 +139,14 @@ def verify_run(
     if require_close_receipt and (not receipts or receipts[-1].tool_name != "run_closed"):
         add_gap("MISSING_RUN_CLOSED", "final receipt is not run_closed")
 
+    if backend is not None:
+        lease_rec = backend.get_lease_record(lease.lease_id)
+        if lease_rec is not None and lease_rec.revoked:
+            add_gap(
+                "LEASE_REVOKED",
+                f"lease was revoked on backend (reason={lease_rec.revocation_reason!r})",
+            )
+
     # (c) Anchored epochs, Merkle inclusion proofs, consistency proofs, and STH signatures
     resolved_epochs: list[EpochAnchor] = (
         list(epochs)
