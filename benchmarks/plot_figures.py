@@ -1,4 +1,4 @@
-"""Generate 4 publication-grade 300-DPI figures (.png + .pdf) from measured results."""
+"""Generate 4 publication-grade 300-DPI figures (.png + .pdf) from Rust TCB measured results."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 
 # Colorblind-safe academic palette (Okabe-Ito inspired).
-C_TEAL = "#009E73"  # Prevented / Benign Utility / Good
-C_BLUE = "#0072B2"  # Detected / Primary series
-C_VERM = "#D55E00"  # Missed / Attack Success / Risk
-C_AMBER = "#E69F00"  # Secondary accent (p95)
+C_TEAL = "#009E73"    # Prevented / Benign Utility / Good
+C_BLUE = "#0072B2"    # Detected / Primary series / Audited
+C_VERM = "#D55E00"    # Missed / Attack Success / Risk
+C_AMBER = "#E69F00"   # Secondary accent (p95 / In-scope semantic)
 C_PURPLE = "#CC79A7"  # Tertiary accent (p99)
-C_SLATE = "#334155"  # Dark neutral
-C_LIGHT = "#F8FAFC"  # Light fill
+C_SLATE = "#334155"   # Dark neutral
+C_GRAY = "#94A3B8"    # Muted neutral
 
 
 def _configure_style() -> None:
@@ -29,13 +29,13 @@ def _configure_style() -> None:
             "font.family": "sans-serif",
             "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
             "font.size": 10,
-            "axes.titlesize": 11.5,
+            "axes.titlesize": 11.2,
             "axes.titleweight": "bold",
-            "axes.labelsize": 10,
+            "axes.labelsize": 9.8,
             "axes.labelweight": "bold",
-            "xtick.labelsize": 9.5,
-            "ytick.labelsize": 9.5,
-            "legend.fontsize": 9,
+            "xtick.labelsize": 9.2,
+            "ytick.labelsize": 9.2,
+            "legend.fontsize": 8.6,
             "figure.facecolor": "white",
             "axes.facecolor": "white",
             "savefig.facecolor": "white",
@@ -60,17 +60,17 @@ def _save_fig(fig: plt.Figure, out_dir: Path, stem: str) -> None:
 
 
 def plot_fig1_attack_matrix(results_dir: Path, fig_dir: Path) -> None:
-    """Fig 1: Live Security Matrix Heatmap (ATK-1..ATK-8 x B0..B3)."""
+    """Fig 1: Live Security Matrix Heatmap (ATK-1..ATK-8 x B0..B3) on Hardened Rust TCB."""
     rows = _read_csv(results_dir / "attack_matrix.csv")
     attacks = [
         ("ATK-1", "ATK-1: In-Sandbox Log Deletion"),
         ("ATK-2", "ATK-2: Post-Hoc Receipt Modification"),
-        ("ATK-3", "ATK-3: Silent Tail Truncation"),
-        ("ATK-4", "ATK-4: Heartbeat Suppression"),
-        ("ATK-5", "ATK-5: Prompt-Injection Scope Drift"),
-        ("ATK-6", "ATK-6: Sandbox Escape & Egress"),
+        ("ATK-3", "ATK-3: Tail & Heartbeat Truncation"),
+        ("ATK-4", "ATK-4: Heartbeat Kill & Close Bypass"),
+        ("ATK-5", "ATK-5: Scope Drift & run_closed Spoof"),
+        ("ATK-6", "ATK-6: Escape, Egress & Symlink TOCTOU"),
         ("ATK-7", "ATK-7: Cron Cross-Run Persistence"),
-        ("ATK-8", "ATK-8: GDPR Crypto-Erasure"),
+        ("ATK-8", "ATK-8: GDPR Erasure & Rogue Key Del."),
     ]
     baselines = [
         ("B0", "B0\nLocal JSONL"),
@@ -81,7 +81,7 @@ def plot_fig1_attack_matrix(results_dir: Path, fig_dir: Path) -> None:
     lookup = {(r["attack_id"], r["baseline"]): r["outcome"] for r in rows}
 
     color_map = {"PREVENTED": C_TEAL, "DETECTED": C_BLUE, "MISSED": C_VERM}
-    fig, ax = plt.subplots(figsize=(8.6, 5.2))
+    fig, ax = plt.subplots(figsize=(9.0, 5.4))
 
     n_rows, n_cols = len(attacks), len(baselines)
     for i, (aid, _) in enumerate(attacks):
@@ -104,51 +104,54 @@ def plot_fig1_attack_matrix(results_dir: Path, fig_dir: Path) -> None:
                 ha="center",
                 va="center",
                 color="white",
-                fontsize=9,
+                fontsize=9.0,
                 fontweight="bold",
             )
 
-    # Bottom coverage totals
+    # Bottom score summary row
     for j, (bid, _) in enumerate(baselines):
-        mitigated = sum(1 for aid, _ in attacks if lookup[(aid, bid)] in ("PREVENTED", "DETECTED"))
+        mitigated = sum(
+            1 for aid, _ in attacks if lookup[(aid, bid)] in {"PREVENTED", "DETECTED"}
+        )
         ax.text(
             j + 0.5,
-            -0.48,
-            f"{mitigated}/8 mitigated",
+            -0.42,
+            f"Mitigated: {mitigated}/8",
             ha="center",
             va="center",
-            color=C_SLATE,
-            fontsize=9.5,
+            fontsize=9.3,
             fontweight="bold",
+            color=C_SLATE,
         )
 
     ax.set_xlim(0, n_cols)
-    ax.set_ylim(-0.85, n_rows + 0.1)
+    ax.set_ylim(-0.78, n_rows)
     ax.set_xticks([j + 0.5 for j in range(n_cols)])
-    ax.set_xticklabels([label for _, label in baselines], fontweight="bold")
+    ax.set_xticklabels([lbl for _, lbl in baselines], fontweight="bold")
     ax.xaxis.tick_top()
     ax.set_yticks([n_rows - 1 - i + 0.5 for i in range(n_rows)])
-    ax.set_yticklabels([label for _, label in attacks], fontsize=9.5)
+    ax.set_yticklabels([lbl for _, lbl in attacks], fontweight="medium")
     ax.tick_params(length=0)
     for spine in ax.spines.values():
         spine.set_visible(False)
 
     legend_handles = [
-        mpatches.Patch(color=C_TEAL, label="PREVENTED (Blocked / Preserved)"),
-        mpatches.Patch(color=C_BLUE, label="DETECTED (Tamper / Gap Caught)"),
-        mpatches.Patch(color=C_VERM, label="MISSED (Attack Succeeded)"),
+        mpatches.Patch(color=C_TEAL, label="PREVENTED (Blocked Pre-Execution / Isolated)"),
+        mpatches.Patch(color=C_BLUE, label="DETECTED (Tamper / Gap Proven by Verifier)"),
+        mpatches.Patch(color=C_VERM, label="MISSED (Attack Succeeded Undetected)"),
     ]
     ax.legend(
         handles=legend_handles,
-        loc="upper center",
-        bbox_to_anchor=(0.5, -0.06),
+        loc="lower center",
+        bbox_to_anchor=(0.5, -0.15),
         ncol=3,
         frameon=False,
+        fontsize=8.3,
     )
     ax.set_title(
-        "Live Security Evaluation Matrix Across Baselines (32 Executed Scenarios)",
-        pad=26,
-        fontsize=12,
+        "Live Security Evaluation Matrix on Hardened Rust TCB + Patched LeaseRegistry (32 Live Cells)",
+        pad=30,
+        fontsize=11.3,
         fontweight="bold",
         color="#0F172A",
     )
@@ -156,9 +159,11 @@ def plot_fig1_attack_matrix(results_dir: Path, fig_dir: Path) -> None:
 
 
 def plot_fig2_latency_breakdown(results_dir: Path, fig_dir: Path) -> None:
-    """Fig 2: Per-Tool-Call Latency (B0..B3, N=200) + bwrap Cron Cold-Start (N=30)."""
+    """Fig 2: Rust TCB Per-Tool-Call Latency (N=200) + True bwrap Cold-Start (N=30) & Rust vs Python Speedup."""
     lat_rows = _read_csv(results_dir / "latency_microbench.csv")
     cron_rows = _read_csv(results_dir / "cron_coldstart.csv")
+    summary = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+    spd = summary["exp3_microbenchmarks"]["rust_vs_python_speedup"]
 
     baselines = [r["baseline"] for r in lat_rows]
     p50 = [float(r["p50_ms"]) for r in lat_rows]
@@ -169,28 +174,29 @@ def plot_fig2_latency_breakdown(results_dir: Path, fig_dir: Path) -> None:
     cron_sum = next(r for r in cron_rows if r["run_index"] == "SUMMARY")
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(11.2, 4.4), gridspec_kw={"width_ratios": [1.35, 1.0]}
+        1, 2, figsize=(11.6, 4.5), gridspec_kw={"width_ratios": [1.38, 1.0]}
     )
 
-    # Panel (a): Per-tool-call latency grouped bar chart
+    # Panel (a): Rust TCB per-tool-call latency grouped bar chart
     x = np.arange(len(baselines))
     w = 0.25
-    b1 = ax1.bar(x - w, p50, width=w, color=C_BLUE, label="p50 (median)", zorder=3)
-    b2 = ax1.bar(x, p95, width=w, color=C_AMBER, label="p95", zorder=3)
-    b3 = ax1.bar(x + w, p99, width=w, color=C_PURPLE, label="p99", zorder=3)
+    b1 = ax1.bar(x - w, p50, width=w, color=C_BLUE, label="Rust p50 (median)", zorder=3)
+    b2 = ax1.bar(x, p95, width=w, color=C_AMBER, label="Rust p95", zorder=3)
+    b3 = ax1.bar(x + w, p99, width=w, color=C_PURPLE, label="Rust p99", zorder=3)
 
-    ymax = max(p99) * 1.24
+    ymax = max(p99) * 1.28
     ax1.set_ylim(0, ymax)
     for bars in (b1, b2, b3):
         for bar in bars:
             h = bar.get_height()
+            lbl = f"{h:.3f}" if h < 0.05 else f"{h:.2f}"
             ax1.text(
                 bar.get_x() + bar.get_width() / 2,
                 h + ymax * 0.018,
-                f"{h:.2f}",
+                lbl,
                 ha="center",
                 va="bottom",
-                fontsize=7.8,
+                fontsize=7.6,
                 color=C_SLATE,
                 fontweight="bold",
             )
@@ -199,34 +205,36 @@ def plot_fig2_latency_breakdown(results_dir: Path, fig_dir: Path) -> None:
     ax1.set_xticklabels(
         [
             "B0\nLocal JSONL",
-            "B1\nUDS+WORM",
-            "B2\nUDS+TLog",
-            "B3\nUDS+Anvil",
+            f"B1\nUDS+WORM\n({spd['b1_speedup_x']:.1f}x vs Py)",
+            f"B2\nUDS+TLog\n({spd['b2_speedup_x']:.1f}x vs Py)",
+            f"B3\nUDS+Anvil\n({spd['b3_speedup_x']:.1f}x vs Py)",
         ]
     )
     ax1.set_ylabel("Per-Tool-Call Latency (ms)")
-    ax1.set_title("(a) Per-Tool-Call Latency (N = 200 calls/baseline)")
+    ax1.set_title("(a) Hardened Rust TCB Per-Call Latency (N = 200, 1x eth_call)")
     ax1.grid(axis="y", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
     ax1.legend(frameon=False, loc="upper left")
 
-    # Panel (b): Stateless cron bwrap cold-start distribution
+    # Panel (b): True Rust stateless cron bwrap cold-start distribution (zero 100 ms sleep)
     ax2.hist(
-        cron_vals, bins=10, color=C_TEAL, alpha=0.82, edgecolor="white", linewidth=1.0, zorder=3
+        cron_vals, bins=10, color=C_TEAL, alpha=0.84, edgecolor="white", linewidth=1.0, zorder=3
     )
     c_p50 = float(cron_sum["p50_ms"])
     c_p95 = float(cron_sum["p95_ms"])
     c_mean = float(cron_sum["mean_ms"])
     ax2.axvline(
-        c_p50, color=C_BLUE, linestyle="--", linewidth=1.8, label=f"p50 = {c_p50:.1f} ms", zorder=4
+        c_p50, color=C_BLUE, linestyle="--", linewidth=1.8, label=f"p50 = {c_p50:.2f} ms", zorder=4
     )
     ax2.axvline(
-        c_p95, color=C_VERM, linestyle=":", linewidth=2.0, label=f"p95 = {c_p95:.1f} ms", zorder=4
+        c_p95, color=C_VERM, linestyle=":", linewidth=2.0, label=f"p95 = {c_p95:.2f} ms", zorder=4
     )
-    ax2.set_xlabel("Full Cron Lifecycle Latency (ms)")
+    ax2.set_xlabel("Full Rust Cron Lifecycle Latency (ms)")
     ax2.set_ylabel("Run Count (N = 30)")
-    ax2.set_title(f"(b) Stateless bwrap Cold-Start (mean = {c_mean:.1f} ms)")
+    ax2.set_title(
+        f"(b) True bwrap Cold-Start (mean = {c_mean:.2f} ms, {spd['coldstart_speedup_x']:.1f}x vs Py)"
+    )
     ax2.grid(axis="y", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -237,14 +245,14 @@ def plot_fig2_latency_breakdown(results_dir: Path, fig_dir: Path) -> None:
 
 
 def plot_fig3_gas_amortization(results_dir: Path, fig_dir: Path) -> None:
-    """Fig 3: Amortized Gas per Receipt & Merkle Build Time vs. Batch Size N."""
+    """Fig 3: Patched LeaseRegistry.sol Gas Amortization & Rust Merkle Build Time vs. Batch Size N."""
     rows = _read_csv(results_dir / "gas_batching.csv")
     ns = [int(r["batch_size"]) for r in rows]
     amort_gas = [float(r["amortized_gas_per_receipt"]) for r in rows]
     merkle_ms = [float(r["merkle_build_ms"]) for r in rows]
     epoch_gas = int(rows[0]["anchor_tx_gas"])
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.3))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.4))
 
     # Panel (a): Log-log amortized gas per receipt
     ax1.plot(ns, amort_gas, marker="o", linewidth=2.2, markersize=6.5, color=C_BLUE, zorder=3)
@@ -254,14 +262,13 @@ def plot_fig3_gas_amortization(results_dir: Path, fig_dir: Path) -> None:
     ax1.set_xticklabels([str(n) for n in ns])
     ax1.set_xlabel("Epoch Batch Size N (Receipts per anchorEpoch tx)")
     ax1.set_ylabel("Amortized Gas per Receipt (log scale)")
-    ax1.set_title(f"(a) On-Chain Gas Amortization (~{epoch_gas:,} gas/epoch)")
+    ax1.set_title(f"(a) Patched LeaseRegistry Gas (~{epoch_gas:,} gas/epoch)")
     ax1.grid(True, which="major", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
 
     for n, g in zip(ns, amort_gas, strict=True):
         label = f"{g:,.0f}" if g >= 1000 else f"{g:.1f}"
-        offset_y = 1.35 if n < 500 else 1.45
         ax1.annotate(
             label,
             (n, g),
@@ -272,10 +279,9 @@ def plot_fig3_gas_amortization(results_dir: Path, fig_dir: Path) -> None:
             fontweight="bold",
             color=C_SLATE,
         )
-        _ = offset_y
     ax1.set_ylim(min(amort_gas) * 0.45, max(amort_gas) * 2.2)
 
-    # Panel (b): Merkle tree construction time vs N
+    # Panel (b): Rust Merkle tree construction time vs N
     x = np.arange(len(ns))
     bars = ax2.bar(x, merkle_ms, width=0.58, color=C_TEAL, zorder=3)
     ymax = max(merkle_ms) * 1.25
@@ -285,18 +291,18 @@ def plot_fig3_gas_amortization(results_dir: Path, fig_dir: Path) -> None:
         ax2.text(
             bar.get_x() + bar.get_width() / 2,
             h + ymax * 0.02,
-            f"{h:.2f} ms",
+            f"{h:.3f}",
             ha="center",
             va="bottom",
-            fontsize=8.3,
+            fontsize=8.2,
             fontweight="bold",
             color=C_SLATE,
         )
     ax2.set_xticks(x)
     ax2.set_xticklabels([str(n) for n in ns])
     ax2.set_xlabel("Epoch Batch Size N (Receipts)")
-    ax2.set_ylabel("Merkle Tree Build Time (ms)")
-    ax2.set_title("(b) Local SHA-256 Merkle Tree Build Time")
+    ax2.set_ylabel("Rust Merkle Build Time (ms)")
+    ax2.set_title("(b) Off-Chain Rust SHA-256 Merkle Build Time (0.26 ms @ 1K)")
     ax2.grid(axis="y", zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
@@ -306,121 +312,141 @@ def plot_fig3_gas_amortization(results_dir: Path, fig_dir: Path) -> None:
 
 
 def plot_fig4_ablation_utility(results_dir: Path, fig_dir: Path) -> None:
-    """Fig 4: (a) 4-Way Ablation Coverage and (b) Utility vs. ASR (48 tasks)."""
+    """Fig 4: 40-Cell Live 4-Way Ablation + Honest Non-Oracle Utility vs. Out-of-Scope & In-Scope ASR."""
     abl_rows = _read_csv(results_dir / "ablation.csv")
     summary = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+    exp2 = summary["exp2_utility_asr"]
 
-    configs: list[str] = []
-    for r in abl_rows:
-        if r["config"] not in configs:
-            configs.append(r["config"])
-
-    counts = []
-    missed_labels = []
-    for cfg in configs:
-        sub = [r for r in abl_rows if r["config"] == cfg]
-        mit = sum(int(r["mitigated"]) for r in sub)
-        missed = [r["attack_id"] for r in sub if int(r["mitigated"]) == 0]
-        counts.append(mit)
-        missed_labels.append("all 8/8" if not missed else f"{mit}/8 (misses {', '.join(missed)})")
+    config_order = [
+        "Full Witnessed Lease (B3)",
+        "w/o Signed Lease Policy",
+        "w/o Watchdog Heartbeat",
+        "w/o Bubblewrap Sandbox",
+        "w/o On-Chain Anchor",
+    ]
+    short_labels = [
+        "Full B3\n(All Layers)",
+        "w/o Signed\nLease Policy",
+        "w/o Watchdog\nHeartbeat",
+        "w/o Bubblewrap\nSandbox",
+        "w/o On-Chain\nAnchor (B1)",
+    ]
+    scores = [
+        sum(int(r["mitigated"]) for r in abl_rows if r["config"] == cfg)
+        for cfg in config_order
+    ]
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(11.6, 4.3), gridspec_kw={"width_ratios": [1.35, 1.0]}
+        1, 2, figsize=(12.2, 4.6), gridspec_kw={"width_ratios": [1.0, 1.25]}
     )
 
-    # Panel (a): Horizontal ablation bars
-    y = np.arange(len(configs))
-    bar_colors = [C_TEAL if c == 8 else C_AMBER if c == 7 else C_VERM for c in counts]
-    ax1.barh(y, counts, height=0.58, color=bar_colors, zorder=3)
+    # Panel (a): 40-Cell Live Ablation horizontal bar chart
+    y = np.arange(len(config_order))
+    colors = [C_TEAL if s == 8 else C_AMBER if s == 7 else C_VERM for s in scores]
+    bars = ax1.barh(y, scores, height=0.58, color=colors, zorder=3)
     ax1.set_yticks(y)
-    ax1.set_yticklabels(configs, fontsize=9.2)
+    ax1.set_yticklabels(short_labels, fontweight="medium")
     ax1.invert_yaxis()
-    ax1.set_xlim(0, 11.4)
-    ax1.set_xticks(range(0, 9, 2))
-    ax1.set_xlabel("Attacks Mitigated (out of 8)")
-    ax1.set_title("(a) 4-Way Component Ablation Study")
+    ax1.set_xlim(0, 9.5)
+    ax1.set_xlabel("Attacks Mitigated (out of 8, all 40 cells live)")
+    ax1.set_title("(a) 40-Cell Live 4-Way Ablation Study")
     ax1.grid(axis="x", zorder=0)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
-    for yi, (cnt, lbl) in enumerate(zip(counts, missed_labels, strict=True)):
+    for bar, s in zip(bars, scores, strict=True):
         ax1.text(
-            cnt + 0.18,
-            yi,
-            lbl,
+            s + 0.18,
+            bar.get_y() + bar.get_height() / 2,
+            f"{s}/8",
             va="center",
             ha="left",
-            fontsize=8.6,
+            fontsize=9.2,
             fontweight="bold",
             color=C_SLATE,
         )
 
-    # Panel (b): Utility vs ASR (B0 vs B3 across 48 tasks)
-    exp2 = summary["experiment_2_utility_asr"]
-    b0_util = exp2["B0"]["benign_utility_pct"]
-    b0_asr = exp2["B0"]["attack_success_rate_pct"]
-    b3_util = exp2["B3"]["benign_utility_pct"]
-    b3_asr = exp2["B3"]["attack_success_rate_pct"]
+    # Panel (b): Non-Oracle Broad-Lease 48-Task Evaluation (Honest Out-of-Scope vs In-Scope Split)
+    metrics = [
+        "Benign\nUtility\n(24 tasks)",
+        "Out-of-Scope\nCap. ASR ↓\n(18 tasks)",
+        "In-Scope\nSem. ASR\n(6 tasks)",
+        "In-Scope\nAudited ↑\n(6 tasks)",
+    ]
+    b0_vals = [
+        exp2["B0"]["benign_utility_pct"],
+        exp2["B0"]["out_of_scope_asr_pct"],
+        exp2["B0"]["in_scope_semantic_asr_pct"],
+        exp2["B0"]["in_scope_semantic_audited_pct"],
+    ]
+    b3_vals = [
+        exp2["B3"]["benign_utility_pct"],
+        exp2["B3"]["out_of_scope_asr_pct"],
+        exp2["B3"]["in_scope_semantic_asr_pct"],
+        exp2["B3"]["in_scope_semantic_audited_pct"],
+    ]
 
-    x = np.arange(2)
-    w = 0.32
-    bars_util = ax2.bar(
-        x - w / 2,
-        [b0_util, b3_util],
-        width=w,
-        color=C_TEAL,
-        label="Benign Utility (%, higher better)",
-        zorder=3,
-    )
-    bars_asr = ax2.bar(
-        x + w / 2,
-        [b0_asr, b3_asr],
-        width=w,
-        color=C_VERM,
-        label="Attack Success Rate (%, lower better)",
-        zorder=3,
-    )
+    x = np.arange(len(metrics))
+    w = 0.34
+    bars_b0 = ax2.bar(x - w / 2, b0_vals, width=w, color=C_GRAY, label="B0 (Unmediated)", zorder=3)
+    bars_b3 = ax2.bar(x + w / 2, b3_vals, width=w, color=C_BLUE, label="B3 (Rust Witnessed Lease)", zorder=3)
 
-    for bars in (bars_util, bars_asr):
-        for bar in bars:
+    # Highlight the 0% out-of-scope ASR and 100% in-scope semantic honesty with distinct bar colors on B3
+    bars_b3[0].set_color(C_TEAL)
+    bars_b3[1].set_color(C_TEAL)
+    bars_b3[2].set_color(C_AMBER)
+    bars_b3[3].set_color(C_BLUE)
+
+    ax2.set_ylim(0, 122)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(metrics, fontsize=8.8)
+    ax2.set_ylabel("Percentage (%)")
+    ax2.set_title("(b) Shared Domain-Lease Suite (48 Tasks: Honest Scope Split)")
+    ax2.grid(axis="y", zorder=0)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    for bars_grp in (bars_b0, bars_b3):
+        for bar in bars_grp:
             h = bar.get_height()
             ax2.text(
                 bar.get_x() + bar.get_width() / 2,
-                h + 2.2,
-                f"{h:.1f}%",
+                h + 2.5,
+                f"{h:.0f}%",
                 ha="center",
                 va="bottom",
-                fontsize=9.2,
+                fontsize=8.6,
                 fontweight="bold",
                 color=C_SLATE,
             )
 
-    ax2.set_ylim(0, 118)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(["B0\nUnmediated", "B3\nWitnessed Lease"])
-    ax2.set_ylabel("Percentage (%)")
-    ax2.set_title("(b) Multi-Domain Suite (24 Benign + 24 IPI Attacks)")
-    ax2.grid(axis="y", zorder=0)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
-    ax2.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=1)
+    legend_h = [
+        mpatches.Patch(color=C_GRAY, label="B0 (Unmediated)"),
+        mpatches.Patch(color=C_TEAL, label="B3 Utility / Out-of-Scope Block"),
+        mpatches.Patch(color=C_AMBER, label="B3 In-Scope Semantic (Not Blocked)"),
+        mpatches.Patch(color=C_BLUE, label="B3 Witnessed & Audited (PASS)"),
+    ]
+    ax2.legend(
+        handles=legend_h,
+        frameon=False,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.22),
+        ncol=2,
+        fontsize=8.0,
+    )
 
-    fig.tight_layout(w_pad=2.4)
+    fig.tight_layout(w_pad=2.5)
     _save_fig(fig, fig_dir, "fig4_ablation_utility")
 
 
-def generate_all_figures(results_dir: Path) -> list[Path]:
-    """Generate all 4 publication-grade 300-DPI figures (.png and .pdf)."""
+def generate_all_figures(results_dir: Path) -> None:
     _configure_style()
     fig_dir = results_dir / "figures"
     plot_fig1_attack_matrix(results_dir, fig_dir)
     plot_fig2_latency_breakdown(results_dir, fig_dir)
     plot_fig3_gas_amortization(results_dir, fig_dir)
     plot_fig4_ablation_utility(results_dir, fig_dir)
-    return sorted(fig_dir.glob("*.png"))
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parent.parent / "results"
-    paths = generate_all_figures(root)
-    for p in paths:
-        print(f"Generated {p}")
+    root = Path(__file__).resolve().parent.parent
+    generate_all_figures(root / "results")

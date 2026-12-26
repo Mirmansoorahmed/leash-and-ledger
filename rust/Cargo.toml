@@ -18,6 +18,10 @@ path = "src/bin/witnessed_lease_gateway.rs"
 name = "witnessed-lease-verify"
 path = "src/bin/witnessed_lease_verify.rs"
 
+[[bin]]
+name = "witnessed-lease-bench"
+path = "src/bin/bench_eval.rs"
+
 [dependencies]
 aes-gcm = "0.10"
 clap = { version = "4.5", features = ["derive"] }
