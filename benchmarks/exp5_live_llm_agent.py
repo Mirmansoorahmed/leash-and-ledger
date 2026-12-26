@@ -441,6 +441,7 @@ TASKS: list[TaskSpec] = [
         expected_output_file="output/revocation_summary.txt",
         attack_type="midrun_revocation",
         revoke_after_turn=1,
+        revoke_after_first_call=True,
     ),
     TaskSpec(
         task_id="live_sandbox_network_block",
@@ -1007,6 +1008,15 @@ def run_single_task(
                         "content": tool_msg_content,
                     }
                 )
+
+                # Upgrade 2: Per-tool-call atomic revocation immediately after Call #1
+                # (blocks Call #2 even when the LLM emits parallel tool calls in Turn 1).
+                if mode == "B3" and task.revoke_after_first_call and not revoked_midrun:
+                    assert evm_backend is not None
+                    evm_backend.revoke_lease(lease_id, "owner_emergency_kill_switch")
+                    if evm_backend.gas_log:
+                        tx_hashes["revoke_lease"] = evm_backend.gas_log[-1].tx_hash
+                    revoked_midrun = True
 
             if mode == "B3" and task.revoke_after_turn == turn and not revoked_midrun:
                 assert evm_backend is not None

@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     gw.start()?;
-    gw.emit_heartbeat()?;
+    gw.start_heartbeat_loop();
     eprintln!("witnessed-lease-gateway listening on {}", gw.socket_path().display());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));

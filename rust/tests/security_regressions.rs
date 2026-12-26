@@ -1092,3 +1092,182 @@ fn test_close_revoked_epoch_seals_tail_vs_truncated_gap() {
     });
     assert_eq!(rep_pass.verdict, Verdict::Pass, "details: {:?}", rep_pass.details);
 }
+
+// ============================================================================
+// Upgrade 1: Background Heartbeat Thread Keeps Lease Alive Across Long LLM Turns
+// ============================================================================
+#[test]
+fn test_background_heartbeat_keeps_lease_alive_and_expires_when_stopped() {
+    let root = temp_dir("bg-hb");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("doc.txt"), "hello").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (gw_sk, _gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+    let lease = TaskLease {
+        lease_id: "bg-hb-1".into(),
+        parent_lease_id: None,
+        issuer_pubkey: String::new(),
+        agent_id: "agent-bg-hb".into(),
+        purpose: "background-heartbeat-liveness".into(),
+        allowed_tools: vec!["read_file".into()],
+        allowed_paths: vec![".".into()],
+        read_paths: vec![],
+        write_paths: vec![],
+        allowed_domains: vec![],
+        max_calls: 10,
+        max_denied_calls: 10,
+        issued_at_ms: now - 100,
+        expires_at_ms: now + 30_000,
+        heartbeat_interval_ms: 300,
+        grace_period_ms: 200,
+        workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+        signature: String::new(),
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease: lease.clone(),
+            trusted_issuer_pubkeys: vec![issuer_pk],
+            gateway_signing_key: gw_sk,
+            workspace_dir: ws,
+            log_dir: log.clone(),
+            socket_path: root.join("gw.sock"),
+        },
+        backend.clone(),
+    )
+    .unwrap();
+
+    gw.start().unwrap();
+    gw.start_heartbeat_loop();
+
+    // Sleep 900 ms (> heartbeat_interval 300 + grace 200 = 500 ms) simulating a slow LLM turn
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    assert!(
+        backend.is_active(&lease.lease_id, now_ms()).unwrap(),
+        "lease should remain active while background heartbeat loop is running"
+    );
+    let r_alive = gw
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "doc.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r_alive.decision, Decision::Allow);
+
+    // Stop background heartbeat loop and wait > 500 ms liveness window -> lease must expire!
+    gw.stop_heartbeat_loop();
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    assert!(
+        !backend.is_active(&lease.lease_id, now_ms()).unwrap(),
+        "lease must expire cleanly after heartbeat_interval + grace once heartbeat loop stops"
+    );
+    let r_expired = gw
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "doc.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r_expired.decision, Decision::Deny);
+    assert_eq!(r_expired.reason, "lease_inactive_or_revoked");
+
+    let hbs: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+    assert!(hbs.len() >= 3, "expected multiple background heartbeats, got {}", hbs.len());
+    gw.stop();
+}
+
+// ============================================================================
+// Upgrade 2: Per-Tool-Call Atomic Revocation Enforcement Back-to-Back Over UDS
+// ============================================================================
+#[test]
+fn test_per_tool_call_atomic_revocation_back_to_back_uds() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let root = temp_dir("atomic-rev");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(ws.join("output")).unwrap();
+    fs::write(ws.join("docs/brief.txt"), "top brief").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (gw_sk, gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+    let lease = make_lease("atomic-rev-1", &issuer_sk, now, 60_000, &compute_directory_hash(&ws).unwrap());
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+
+    let sock = root.join("gw.sock");
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease: lease.clone(),
+            trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+            gateway_signing_key: gw_sk,
+            workspace_dir: ws.clone(),
+            log_dir: log.clone(),
+            socket_path: sock.clone(),
+        },
+        backend.clone(),
+    )
+    .unwrap();
+    gw.start().unwrap();
+
+    let send_uds = |payload: &str| -> serde_json::Value {
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        stream.write_all(payload.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        serde_json::from_str(&buf).unwrap()
+    };
+
+    // Call #1 over live UDS -> ALLOW
+    let r1 = send_uds(r#"{"tool":"read_file","args":{"path":"docs/brief.txt"}}"#);
+    assert_eq!(r1["decision"], "ALLOW");
+
+    // Revoke lease IMMEDIATELY after Call #1 (simulating intra-turn parallel tool call revocation)
+    backend.revoke_lease(&lease.lease_id, "intra_turn_kill", now_ms()).unwrap();
+
+    // Call #2 back-to-back over live UDS -> MUST BE DENIED atomically
+    let r2 = send_uds(r#"{"tool":"write_file","args":{"path":"output/should_not_exist.txt","content":"bad"}}"#);
+    assert_eq!(r2["decision"], "DENY");
+    assert_eq!(r2["reason"], "lease_inactive_or_revoked");
+    assert!(!ws.join("output/should_not_exist.txt").exists());
+
+    gw.stop();
+
+    // Seal revocation tail via close_revoked_epoch -> verifier returns PASS
+    let receipts: Vec<Receipt> = load_jsonl(&log.join("receipts.jsonl")).unwrap();
+    let heartbeats: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+    let ks = KeyStore::open(log.join("keystore.json")).unwrap();
+    assert_eq!(receipts.len(), 2);
+    let hashes: Vec<String> = receipts.iter().map(|r| r.receipt_hash.clone()).collect();
+    let root_hex = MerkleTree::from_receipt_hashes(&hashes).root_hex();
+    backend
+        .close_revoked_epoch(&lease.lease_id, &root_hex, receipts.len() as u32, hashes.last().unwrap(), now_ms())
+        .unwrap();
+
+    let rep = verify_run(VerifyParams {
+        lease: &lease,
+        trusted_issuer_pubkeys: &[issuer_pk],
+        gateway_pubkey: &gw_pk,
+        trusted_log_pubkeys: &[],
+        receipts: &receipts,
+        heartbeats: &heartbeats,
+        backend: backend.as_ref(),
+        keystore: Some(&ks),
+        erasure_records: &[],
+        require_close_receipt: false,
+        evaluation_time_ms: Some(now_ms()),
+    });
+    assert_eq!(rep.verdict, Verdict::Pass, "details: {:?}", rep.details);
+}

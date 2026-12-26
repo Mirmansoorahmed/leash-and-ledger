@@ -1,0 +1,82 @@
+{
+  "experiment": "exp6_anchor_comparison",
+  "n_receipts": 1000,
+  "n_epochs": 10,
+  "batch_size": 100,
+  "backends": {
+    "local_worm": {
+      "backend": "Local Append-Only WORM (JSONL+fsync / SQLite WAL)",
+      "n_receipts": 1000,
+      "jsonl_write_total_ms": 111.68,
+      "jsonl_write_per_receipt_ms": 0.1117,
+      "sqlite_write_total_ms": 110.66,
+      "sqlite_write_per_receipt_ms": 0.1107,
+      "verify_1000_ms": 110.46,
+      "jsonl_storage_bytes": 659390,
+      "sqlite_storage_bytes": 827392,
+      "usd_cost_1000_receipts": 0.0,
+      "equivocation_resistance": "None (compromised host/operator can rewrite or truncate entire log)",
+      "atomic_revocation": "None (local state only; no external kill-switch authority)",
+      "cross_org_auditability": "Low (requires trusting operator local storage)"
+    },
+    "transparency_log": {
+      "backend": "Append-Only Transparency Log (RFC 6962 STH + Consistency Proofs)",
+      "n_receipts": 1000,
+      "n_epochs": 10,
+      "batch_size": 100,
+      "merkle_sth_build_ms": 8.9,
+      "per_epoch_sth_ms": 0.89,
+      "verify_sths_and_consistency_ms": 1.21,
+      "anchor_storage_bytes": 4957,
+      "usd_cost_1000_receipts": 0.0,
+      "equivocation_resistance": "Conditional (requires external witness quorum / gossip network to detect split-view)",
+      "atomic_revocation": "None natively (append-only log only; revocation needs a separate state authority)",
+      "cross_org_auditability": "Medium-High (cryptographic proofs, relies on witness quorum availability)"
+    },
+    "onchain_evm": {
+      "backend": "On-Chain LeaseRegistry.sol (Live Anvil EVM)",
+      "n_receipts": 1000,
+      "n_epochs": 10,
+      "batch_size": 100,
+      "onchain_storage_bytes": 1328,
+      "gas_measured": {
+        "registerLease": 150539,
+        "anchorEpoch_first": 134705,
+        "anchorEpoch_subsequent_mean": 140716,
+        "anchorEpoch_10x_total": 1401146,
+        "pingHeartbeat": 36590,
+        "revokeLease": 76450,
+        "closeRevokedEpoch": 153255,
+        "full_run_register_plus_10_epochs": 1551685,
+        "full_run_register_plus_1_epoch": 285244
+      },
+      "latency_ms_local_anvil": {
+        "registerLease_ms": 22.63,
+        "anchorEpoch_mean_ms": 21.37,
+        "anchorEpoch_10x_total_ms": 213.74,
+        "pingHeartbeat_ms": 17.08,
+        "revokeLease_ms": 17.04,
+        "closeRevokedEpoch_ms": 17.96,
+        "isActive_eth_call_ms": 3.173
+      },
+      "cost_model_assumptions": {
+        "note": "Deterministic parameterized gas-price model (not live market quotes)",
+        "eth_usd": 3000.0,
+        "l1_gas_price_gwei": 10.0,
+        "l2_gas_price_gwei": 0.05
+      },
+      "estimated_usd_cost": {
+        "l1_register_plus_10_epochs_1000_receipts": 46.5506,
+        "l1_register_plus_1_epoch_1000_receipts": 8.5573,
+        "l1_per_receipt_10ep_usd": 0.046551,
+        "l2_register_plus_10_epochs_1000_receipts": 0.232753,
+        "l2_register_plus_1_epoch_1000_receipts": 0.042787,
+        "l2_per_receipt_10ep_usd": 0.00023275,
+        "l2_revoke_plus_close_revoked_epoch_usd": 0.034456
+      },
+      "equivocation_resistance": "Strong (public consensus prevents split-view equivocation without custom gossip)",
+      "atomic_revocation": "Native (on-chain isActive/revokeLease + permissionless liveness-timeout kill switch)",
+      "cross_org_auditability": "High (zero-trust third-party verification against immutable on-chain roots)"
+    }
+  }
+}

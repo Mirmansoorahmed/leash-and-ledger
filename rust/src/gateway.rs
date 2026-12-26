@@ -15,7 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -360,6 +360,8 @@ pub struct WitnessGateway {
     running: Arc<AtomicBool>,
     wake_write_fd: Mutex<Option<OwnedFd>>,
     server_thread: Mutex<Option<JoinHandle<()>>>,
+    hb_stop: Arc<(Mutex<bool>, Condvar)>,
+    hb_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl WitnessGateway {
@@ -419,6 +421,8 @@ impl WitnessGateway {
             running: Arc::new(AtomicBool::new(false)),
             wake_write_fd: Mutex::new(None),
             server_thread: Mutex::new(None),
+            hb_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            hb_thread: Mutex::new(None),
         })
     }
 
@@ -500,8 +504,116 @@ impl WitnessGateway {
         Ok(())
     }
 
+    /// Start a clean, stoppable background heartbeat thread that pings the backend every
+    /// heartbeat_interval_ms / 2 (min 100 ms) so long LLM inference turns never falsely trip
+    /// the liveness window. Stops immediately if the lease becomes inactive/revoked/closed.
+    pub fn start_heartbeat_loop(&self) {
+        let mut slot = self.hb_thread.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        {
+            let mut stopped = self.hb_stop.0.lock().unwrap();
+            *stopped = false;
+        }
+        let interval_ms = {
+            let g = self.inner.lock().unwrap();
+            (g.lease.heartbeat_interval_ms / 2).max(100)
+        };
+        let inner = Arc::clone(&self.inner);
+        let backend = Arc::clone(&self.backend);
+        let hb_stop = Arc::clone(&self.hb_stop);
+
+        let handle = thread::spawn(move || {
+            let wait_dur = Duration::from_millis(interval_ms);
+            loop {
+                {
+                    let (lock, cvar) = &*hb_stop;
+                    let guard = lock.lock().unwrap();
+                    if *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar.wait_timeout(guard, wait_dur).unwrap();
+                    if *guard {
+                        break;
+                    }
+                }
+
+                let lease_id = {
+                    let g = inner.lock().unwrap();
+                    if g.closed {
+                        break;
+                    }
+                    g.lease.lease_id.clone()
+                };
+
+                // Stop immediately if lease is revoked, closed, or expired on backend
+                match backend.is_active(&lease_id, now_ms()) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+
+                // Emit signed heartbeat under lock, then release lock before backend RPC
+                let emitted: Option<(u64, u64)> = {
+                    let mut g = inner.lock().unwrap();
+                    if g.closed {
+                        None
+                    } else {
+                        g.hb_seq += 1;
+                        let ts = now_ms();
+                        let hb_res = Heartbeat {
+                            seq: g.hb_seq,
+                            lease_id: g.lease.lease_id.clone(),
+                            timestamp_ms: ts,
+                            receipt_count: g.seq,
+                            latest_receipt_hash: g.prev_hash.clone(),
+                            gateway_pubkey: String::new(),
+                            signature: String::new(),
+                        }
+                        .finalize(&g.gateway_sk);
+                        if let Ok(hb) = hb_res {
+                            let hb_path = g.log_dir.join("heartbeats.jsonl");
+                            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&hb_path) {
+                                if let Ok(line) = serde_json::to_string(&hb) {
+                                    let _ = writeln!(f, "{line}");
+                                    let _ = f.sync_all();
+                                }
+                            }
+                            Some((hb.seq, ts))
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                if let Some((hb_seq, ts)) = emitted {
+                    if backend.ping_heartbeat(&lease_id, hb_seq, ts).is_err() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        });
+        *slot = Some(handle);
+    }
+
+    /// Stop the background heartbeat thread immediately via Condvar notification.
+    pub fn stop_heartbeat_loop(&self) {
+        {
+            let (lock, cvar) = &*self.hb_stop;
+            let mut stopped = lock.lock().unwrap();
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.hb_thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Instant clean shutdown via wake pipe (no sleep/timeout artifact, closes B-02).
     pub fn stop(&self) {
+        self.stop_heartbeat_loop();
         if !self.running.swap(false, Ordering::SeqCst) {
             return;
         }
