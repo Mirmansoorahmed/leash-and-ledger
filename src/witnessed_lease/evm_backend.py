@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -99,7 +100,7 @@ def _send_signed_tx(
     acct = Account.from_key(private_key)
     tx: dict[str, Any] = dict(tx_dict)
     tx.setdefault("from", acct.address)
-    tx.setdefault("nonce", w3.eth.get_transaction_count(acct.address))
+    tx.setdefault("nonce", w3.eth.get_transaction_count(acct.address, "pending"))
     tx.setdefault("chainId", w3.eth.chain_id)
     if "gasPrice" not in tx and "maxFeePerGas" not in tx:
         tx["gasPrice"] = w3.eth.gas_price
@@ -186,6 +187,7 @@ class EvmLeaseRegistryBackend(AnchorBackend):
         self._issuer_pubkeys: dict[str, str] = {}
         self._revocation_reasons: dict[str, str] = {}
         self._consistency_proofs: dict[tuple[str, int], MerkleConsistencyProof] = {}
+        self._tx_lock = threading.Lock()
 
     @property
     def gas_log(self) -> list[GasRecord]:
@@ -201,15 +203,16 @@ class EvmLeaseRegistryBackend(AnchorBackend):
     ) -> GasRecord:
         key = self.private_key if signer_key is None else signer_key
         acct = Account.from_key(key)
-        tx = fn_call.build_transaction(
-            {
-                "from": acct.address,
-                "nonce": self.w3.eth.get_transaction_count(acct.address),
-                "chainId": self.w3.eth.chain_id,
-                "gasPrice": self.w3.eth.gas_price,
-            }
-        )
-        tx_hash, gas_used, block_num, _ = _send_signed_tx(self.w3, key, dict(tx))
+        with self._tx_lock:
+            tx = fn_call.build_transaction(
+                {
+                    "from": acct.address,
+                    "nonce": self.w3.eth.get_transaction_count(acct.address, "pending"),
+                    "chainId": self.w3.eth.chain_id,
+                    "gasPrice": self.w3.eth.gas_price,
+                }
+            )
+            tx_hash, gas_used, block_num, _ = _send_signed_tx(self.w3, key, dict(tx))
         rec = GasRecord(
             function=fn_name,
             tx_hash=tx_hash,
@@ -258,6 +261,15 @@ class EvmLeaseRegistryBackend(AnchorBackend):
         """Heartbeats are batched into epoch anchors on-chain to avoid per-tick gas."""
         _ = (lease_id, heartbeat_seq, timestamp)
 
+    def ping_heartbeat(self, lease_id: str, heartbeat_seq: int) -> GasRecord:
+        """Lightweight on-chain liveness refresh for idle agents with zero new receipts."""
+        lease_key = lease_id_to_bytes32(lease_id)
+        return self._call_tx(
+            "pingHeartbeat",
+            self.contract.functions.pingHeartbeat(lease_key, max(1, int(heartbeat_seq))),
+            lease_id=lease_id,
+        )
+
     def anchor_epoch(
         self,
         *,
@@ -277,7 +289,7 @@ class EvmLeaseRegistryBackend(AnchorBackend):
             if prev_root == GENESIS_HASH
             else hex_or_hash_to_bytes32(prev_root)
         )
-        hb_seq_u64 = max(0, int(heartbeat_seq))
+        hb_seq_u64 = max(1, int(heartbeat_seq))
 
         self._call_tx(
             "anchorEpoch",
@@ -368,7 +380,16 @@ class EvmLeaseRegistryBackend(AnchorBackend):
 
     def get_epochs(self, lease_id: str) -> list[EpochAnchor]:
         lease_key = lease_id_to_bytes32(lease_id)
-        raw_epochs = self.contract.functions.getEpochs(lease_key).call()
+        total = int(self.contract.functions.getEpochCount(lease_key).call())
+        raw_epochs: list[Any] = []
+        page_size = 256
+        offset = 0
+        while offset < total:
+            page = self.contract.functions.getEpochs(lease_key, offset, page_size).call()
+            if not page:
+                break
+            raw_epochs.extend(page)
+            offset += len(page)
         result: list[EpochAnchor] = []
         for ep in raw_epochs:
             idx = int(ep[0])

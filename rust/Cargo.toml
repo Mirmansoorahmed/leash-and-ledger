@@ -1,0 +1,40 @@
+[package]
+name = "witnessed-lease-core"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Mir Mansoor Ahmed <mirmansoor7@gmail.com>"]
+description = "Hardened Rust Security TCB for Witnessed Lease: containment-backed out-of-band witnessing and liveness-coupled revocation."
+
+[lib]
+name = "witnessed_lease_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "witnessed-lease-gateway"
+path = "src/bin/witnessed_lease_gateway.rs"
+
+[[bin]]
+name = "witnessed-lease-verify"
+path = "src/bin/witnessed_lease_verify.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hex = "0.4"
+hmac = "0.12"
+libc = "0.2"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sha3 = "0.10"
+thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -213,6 +213,7 @@ print(json.dumps({"r1": r1["decision"], "r2": r2["decision"], "r3": r3["decision
             assert not tick0.closed
 
             gw.emit_close_receipt({"status": "ok"})
+            gw.emit_heartbeat()
             tick1 = watchdog.tick()
             assert tick1.epoch_anchored is not None
             assert tick1.epoch_anchored.epoch_index == 1

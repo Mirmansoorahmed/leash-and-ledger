@@ -1,0 +1,78 @@
+//! CLI binary for Independent Verifier (exit codes: 0=PASS, 2=TAMPERED, 3=GAP, 4=INVALID_LEASE).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use witnessed_lease_core::backends::{AnchorBackend, LocalWormBackend};
+use witnessed_lease_core::crypto::KeyStore;
+use witnessed_lease_core::lease::TaskLease;
+use witnessed_lease_core::ledger::{Heartbeat, Receipt};
+use witnessed_lease_core::verifier::{verify_run, Verdict, VerifyParams};
+use witnessed_lease_core::watchdog::load_jsonl;
+
+#[derive(Parser, Debug)]
+#[command(name = "witnessed-lease-verify", about = "Independent Verifier for Witnessed Lease")]
+struct Args {
+    #[arg(long)]
+    ledger_dir: PathBuf,
+    #[arg(long)]
+    trusted_issuer_pubkey: String,
+    #[arg(long)]
+    gateway_pubkey: String,
+    #[arg(long, default_value_t = false)]
+    require_close_receipt: bool,
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let lease: TaskLease = match fs::read_to_string(args.ledger_dir.join("lease.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    {
+        Some(l) => l,
+        None => {
+            eprintln!("failed to load lease.json");
+            return ExitCode::from(4);
+        }
+    };
+    let receipts: Vec<Receipt> =
+        load_jsonl(&args.ledger_dir.join("receipts.jsonl")).unwrap_or_default();
+    let heartbeats: Vec<Heartbeat> =
+        load_jsonl(&args.ledger_dir.join("heartbeats.jsonl")).unwrap_or_default();
+    let keystore = KeyStore::open(args.ledger_dir.join("keystore.json")).ok();
+    let backend = match LocalWormBackend::new(args.ledger_dir.join("backend")) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("backend open failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let _ = backend.register_lease(&lease, lease.issued_at_ms);
+
+    let report = verify_run(VerifyParams {
+        lease: &lease,
+        trusted_issuer_pubkeys: &[args.trusted_issuer_pubkey],
+        gateway_pubkey: &args.gateway_pubkey,
+        trusted_log_pubkeys: &[],
+        receipts: &receipts,
+        heartbeats: &heartbeats,
+        backend: &backend,
+        keystore: keystore.as_ref(),
+        erasure_records: &[],
+        require_close_receipt: args.require_close_receipt,
+        evaluation_time_ms: None,
+    });
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    match report.verdict {
+        Verdict::Pass => ExitCode::SUCCESS,
+        Verdict::Tampered => ExitCode::from(2),
+        Verdict::Gap => ExitCode::from(3),
+        Verdict::InvalidLease => ExitCode::from(4),
+    }
+}

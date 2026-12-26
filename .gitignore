@@ -9,3 +9,4 @@ build/
 *.egg-info/
 contracts/forge-cache/
 contracts/artifacts/
+rust/target/
