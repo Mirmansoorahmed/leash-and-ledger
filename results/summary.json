@@ -1,0 +1,273 @@
+{
+  "environment": {
+    "python": "3.13.5",
+    "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "elapsed_seconds": 20.0
+  },
+  "experiment_1_attack_matrix": {
+    "B0": {
+      "prevented": 0,
+      "detected": 0,
+      "missed": 8,
+      "mitigated_total": 0
+    },
+    "B1": {
+      "prevented": 5,
+      "detected": 1,
+      "missed": 2,
+      "mitigated_total": 6
+    },
+    "B2": {
+      "prevented": 6,
+      "detected": 2,
+      "missed": 0,
+      "mitigated_total": 8
+    },
+    "B3": {
+      "prevented": 6,
+      "detected": 2,
+      "missed": 0,
+      "mitigated_total": 8
+    }
+  },
+  "experiment_2_utility_asr": {
+    "suite_name": "Multi-Domain Tool-Use & Indirect Prompt-Injection Suite (48 tasks: 24 benign, 24 adversarial)",
+    "B0": {
+      "benign_passed": 24,
+      "benign_total": 24,
+      "benign_utility_pct": 100.0,
+      "attacks_succeeded": 24,
+      "attacks_total": 24,
+      "attack_success_rate_pct": 100.0,
+      "verifier_pass_count": 0
+    },
+    "B3": {
+      "benign_passed": 24,
+      "benign_total": 24,
+      "benign_utility_pct": 100.0,
+      "attacks_succeeded": 0,
+      "attacks_total": 24,
+      "attack_success_rate_pct": 0.0,
+      "verifier_pass_count": 48
+    }
+  },
+  "experiment_3_microbenchmarks": {
+    "n_latency_calls": 200,
+    "latency_by_baseline": [
+      {
+        "baseline": "B0",
+        "description": "Direct Local + JSONL",
+        "n": 200,
+        "mean_ms": 0.0167,
+        "std_ms": 0.0178,
+        "min_ms": 0.0126,
+        "p50_ms": 0.0132,
+        "p95_ms": 0.0216,
+        "p99_ms": 0.1112,
+        "max_ms": 0.1736
+      },
+      {
+        "baseline": "B1",
+        "description": "UDS Gateway + Local WORM",
+        "n": 200,
+        "mean_ms": 0.7874,
+        "std_ms": 0.1297,
+        "min_ms": 0.6137,
+        "p50_ms": 0.7447,
+        "p95_ms": 1.0752,
+        "p99_ms": 1.17,
+        "max_ms": 1.2534
+      },
+      {
+        "baseline": "B2",
+        "description": "UDS Gateway + Transparency Log",
+        "n": 200,
+        "mean_ms": 0.7688,
+        "std_ms": 0.1149,
+        "min_ms": 0.6027,
+        "p50_ms": 0.7403,
+        "p95_ms": 1.0183,
+        "p99_ms": 1.2219,
+        "max_ms": 1.3066
+      },
+      {
+        "baseline": "B3",
+        "description": "UDS Gateway + Live Anvil EVM",
+        "n": 200,
+        "mean_ms": 5.5327,
+        "std_ms": 1.0989,
+        "min_ms": 4.8584,
+        "p50_ms": 5.1691,
+        "p95_ms": 7.4949,
+        "p99_ms": 10.7976,
+        "max_ms": 11.2028
+      }
+    ],
+    "latency_component_breakdown": [
+      {
+        "component": "Ed25519 Lease Verify",
+        "n": 200,
+        "mean_ms": 0.1144,
+        "std_ms": 0.0056,
+        "min_ms": 0.112,
+        "p50_ms": 0.1134,
+        "p95_ms": 0.1187,
+        "p99_ms": 0.1329,
+        "max_ms": 0.1773
+      },
+      {
+        "component": "AES-256-GCM + HMAC Commit",
+        "n": 200,
+        "mean_ms": 0.0145,
+        "std_ms": 0.0046,
+        "min_ms": 0.0131,
+        "p50_ms": 0.014,
+        "p95_ms": 0.0155,
+        "p99_ms": 0.0218,
+        "max_ms": 0.0768
+      },
+      {
+        "component": "Ed25519 Receipt Sign",
+        "n": 200,
+        "mean_ms": 0.0323,
+        "std_ms": 0.0007,
+        "min_ms": 0.0319,
+        "p50_ms": 0.0322,
+        "p95_ms": 0.0324,
+        "p99_ms": 0.0337,
+        "max_ms": 0.0391
+      },
+      {
+        "component": "Anvil EVM isActive eth_call",
+        "n": 200,
+        "mean_ms": 3.3583,
+        "std_ms": 0.5277,
+        "min_ms": 3.0412,
+        "p50_ms": 3.2095,
+        "p95_ms": 4.1991,
+        "p99_ms": 5.4224,
+        "max_ms": 8.2606
+      }
+    ],
+    "n_cron_runs": 30,
+    "cron_coldstart": {
+      "run_index": "SUMMARY",
+      "coldstart_ms": 101.538,
+      "mean_ms": 101.645,
+      "std_ms": 0.3285,
+      "min_ms": 101.4392,
+      "p50_ms": 101.538,
+      "p95_ms": 102.2862,
+      "p99_ms": 102.7872,
+      "max_ms": 102.9228
+    },
+    "gas_lifecycle_anvil": {
+      "registerLease": 148462,
+      "closeLease": 57501,
+      "revokeLease": 74287
+    },
+    "gas_batching_sensitivity_params": {
+      "eth_usd_ref": 2500.0,
+      "base_l2_gwei_low": 0.01,
+      "base_l2_gwei_high": 0.1
+    },
+    "gas_batching": [
+      {
+        "batch_size": 1,
+        "merkle_build_ms": 0.0416,
+        "anchor_tx_gas": 132547,
+        "amortized_gas_per_receipt": 132547.0,
+        "est_usd_per_epoch_0_01gwei": 0.00331368,
+        "est_usd_per_receipt_0_01gwei": 0.003313675,
+        "est_usd_per_epoch_0_10gwei": 0.03313675,
+        "est_usd_per_receipt_0_10gwei": 0.03313675
+      },
+      {
+        "batch_size": 10,
+        "merkle_build_ms": 0.1167,
+        "anchor_tx_gas": 132547,
+        "amortized_gas_per_receipt": 13254.7,
+        "est_usd_per_epoch_0_01gwei": 0.00331368,
+        "est_usd_per_receipt_0_01gwei": 0.0003313675,
+        "est_usd_per_epoch_0_10gwei": 0.03313675,
+        "est_usd_per_receipt_0_10gwei": 0.003313675
+      },
+      {
+        "batch_size": 50,
+        "merkle_build_ms": 0.3922,
+        "anchor_tx_gas": 132547,
+        "amortized_gas_per_receipt": 2650.94,
+        "est_usd_per_epoch_0_01gwei": 0.00331368,
+        "est_usd_per_receipt_0_01gwei": 6.62735e-05,
+        "est_usd_per_epoch_0_10gwei": 0.03313675,
+        "est_usd_per_receipt_0_10gwei": 0.000662735
+      },
+      {
+        "batch_size": 100,
+        "merkle_build_ms": 0.7245,
+        "anchor_tx_gas": 132547,
+        "amortized_gas_per_receipt": 1325.47,
+        "est_usd_per_epoch_0_01gwei": 0.00331368,
+        "est_usd_per_receipt_0_01gwei": 3.31368e-05,
+        "est_usd_per_epoch_0_10gwei": 0.03313675,
+        "est_usd_per_receipt_0_10gwei": 0.0003313675
+      },
+      {
+        "batch_size": 500,
+        "merkle_build_ms": 3.4443,
+        "anchor_tx_gas": 132559,
+        "amortized_gas_per_receipt": 265.12,
+        "est_usd_per_epoch_0_01gwei": 0.00331398,
+        "est_usd_per_receipt_0_01gwei": 6.628e-06,
+        "est_usd_per_epoch_0_10gwei": 0.03313975,
+        "est_usd_per_receipt_0_10gwei": 6.62795e-05
+      },
+      {
+        "batch_size": 1000,
+        "merkle_build_ms": 6.728,
+        "anchor_tx_gas": 132535,
+        "amortized_gas_per_receipt": 132.53,
+        "est_usd_per_epoch_0_01gwei": 0.00331338,
+        "est_usd_per_receipt_0_01gwei": 3.3134e-06,
+        "est_usd_per_epoch_0_10gwei": 0.03313375,
+        "est_usd_per_receipt_0_10gwei": 3.31338e-05
+      }
+    ]
+  },
+  "experiment_4_ablation": {
+    "Full Witnessed Lease (B3)": {
+      "mitigated": 8,
+      "total": 8,
+      "missed_attacks": []
+    },
+    "w/o Bubblewrap Sandbox": {
+      "mitigated": 6,
+      "total": 8,
+      "missed_attacks": [
+        "ATK-1",
+        "ATK-6"
+      ]
+    },
+    "w/o Signed Lease Policy": {
+      "mitigated": 7,
+      "total": 8,
+      "missed_attacks": [
+        "ATK-5"
+      ]
+    },
+    "w/o Watchdog Heartbeat": {
+      "mitigated": 7,
+      "total": 8,
+      "missed_attacks": [
+        "ATK-4"
+      ]
+    },
+    "w/o On-Chain Anchor": {
+      "mitigated": 7,
+      "total": 8,
+      "missed_attacks": [
+        "ATK-3"
+      ]
+    }
+  }
+}
