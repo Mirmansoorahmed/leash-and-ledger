@@ -302,4 +302,40 @@ contract LeaseRegistryTest {
         registry.revokeLease(LEASE_ID, REASON_TIMEOUT);
         assert(!registry.isActive(LEASE_ID));
     }
+
+    function testCloseRevokedEpochSealsTailOnce() public {
+        _registerDefault();
+        registry.anchorEpoch(LEASE_ID, 0, ROOT_0, bytes32(0), 2, 1);
+        registry.revokeLease(LEASE_ID, keccak256("EMERGENCY_STOP"));
+        assert(!registry.isActive(LEASE_ID));
+
+        bytes32 lastHash = keccak256("receipt-5");
+        registry.closeRevokedEpoch(LEASE_ID, ROOT_1, 5, lastHash);
+
+        assert(registry.finalRevokedEpochAnchored(LEASE_ID));
+        assert(registry.getEpochCount(LEASE_ID) == 2);
+        LeaseRegistry.EpochRecord memory ep = registry.getEpoch(LEASE_ID, 1);
+        assert(ep.epochIndex == 1);
+        assert(ep.merkleRoot == ROOT_1);
+        assert(ep.prevRoot == ROOT_0);
+        assert(ep.receiptCount == 5);
+
+        // Second call must revert
+        vm.expectRevert(LeaseRegistry.RevokedEpochAlreadyAnchored.selector);
+        registry.closeRevokedEpoch(LEASE_ID, ROOT_2, 6, keccak256("receipt-6"));
+    }
+
+    function testCloseRevokedEpochRevertsWhenNotRevoked() public {
+        _registerDefault();
+        vm.expectRevert(LeaseRegistry.LeaseNotRevoked.selector);
+        registry.closeRevokedEpoch(LEASE_ID, ROOT_0, 3, keccak256("receipt-3"));
+    }
+
+    function testCloseRevokedEpochRevertsForUnauthorizedCaller() public {
+        _registerDefault();
+        registry.revokeLease(LEASE_ID, keccak256("EMERGENCY_STOP"));
+        vm.prank(address(0xDEAD));
+        vm.expectRevert(LeaseRegistry.Unauthorized.selector);
+        registry.closeRevokedEpoch(LEASE_ID, ROOT_0, 3, keccak256("receipt-3"));
+    }
 }

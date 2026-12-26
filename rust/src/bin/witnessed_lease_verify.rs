@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use witnessed_lease_core::backends::{AnchorBackend, LocalWormBackend};
+use witnessed_lease_core::backends::{AnchorBackend, EvmLeaseRegistryBackend, LocalWormBackend};
 use witnessed_lease_core::crypto::KeyStore;
 use witnessed_lease_core::lease::TaskLease;
 use witnessed_lease_core::ledger::{Heartbeat, Receipt};
@@ -23,6 +23,14 @@ struct Args {
     gateway_pubkey: String,
     #[arg(long, default_value_t = false)]
     require_close_receipt: bool,
+    #[arg(long, default_value = "worm")]
+    backend: String,
+    #[arg(long)]
+    evm_rpc_url: Option<String>,
+    #[arg(long)]
+    evm_contract: Option<String>,
+    #[arg(long, default_value = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")]
+    evm_sender: String,
 }
 
 fn main() -> ExitCode {
@@ -42,14 +50,30 @@ fn main() -> ExitCode {
     let heartbeats: Vec<Heartbeat> =
         load_jsonl(&args.ledger_dir.join("heartbeats.jsonl")).unwrap_or_default();
     let keystore = KeyStore::open(args.ledger_dir.join("keystore.json")).ok();
-    let backend = match LocalWormBackend::new(args.ledger_dir.join("backend")) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("backend open failed: {e}");
-            return ExitCode::from(2);
+
+    let backend: Box<dyn AnchorBackend> = match args.backend.as_str() {
+        "evm" => {
+            let Some(rpc) = args.evm_rpc_url.as_deref() else {
+                eprintln!("--evm-rpc-url required for --backend evm");
+                return ExitCode::from(2);
+            };
+            let Some(contract) = args.evm_contract.as_deref() else {
+                eprintln!("--evm-contract required for --backend evm");
+                return ExitCode::from(2);
+            };
+            Box::new(EvmLeaseRegistryBackend::attach(rpc, contract, &args.evm_sender))
         }
+        _ => match LocalWormBackend::new(args.ledger_dir.join("backend")) {
+            Ok(b) => {
+                let _ = b.register_lease(&lease, lease.issued_at_ms);
+                Box::new(b)
+            }
+            Err(e) => {
+                eprintln!("backend open failed: {e}");
+                return ExitCode::from(2);
+            }
+        },
     };
-    let _ = backend.register_lease(&lease, lease.issued_at_ms);
 
     let report = verify_run(VerifyParams {
         lease: &lease,
@@ -58,7 +82,7 @@ fn main() -> ExitCode {
         trusted_log_pubkeys: &[],
         receipts: &receipts,
         heartbeats: &heartbeats,
-        backend: &backend,
+        backend: backend.as_ref(),
         keystore: keystore.as_ref(),
         erasure_records: &[],
         require_close_receipt: args.require_close_receipt,

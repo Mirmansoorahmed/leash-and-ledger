@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use ed25519_dalek::SigningKey;
-use witnessed_lease_core::backends::{AnchorBackend, LocalJsonlBackend, LocalWormBackend};
+use witnessed_lease_core::backends::{
+    AnchorBackend, EvmLeaseRegistryBackend, LocalJsonlBackend, LocalWormBackend,
+};
 use witnessed_lease_core::gateway::{GatewayConfig, WitnessGateway};
 use witnessed_lease_core::lease::{now_ms, TaskLease};
 
@@ -27,6 +29,14 @@ struct Args {
     socket_path: PathBuf,
     #[arg(long, default_value = "worm")]
     backend: String,
+    #[arg(long)]
+    evm_rpc_url: Option<String>,
+    #[arg(long)]
+    evm_contract: Option<String>,
+    #[arg(long, default_value = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")]
+    evm_sender: String,
+    #[arg(long, default_value_t = false)]
+    skip_register: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,9 +49,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let backend: Arc<dyn AnchorBackend> = match args.backend.as_str() {
         "jsonl" => Arc::new(LocalJsonlBackend::new(args.log_dir.join("backend"))?),
+        "evm" => {
+            let rpc = args
+                .evm_rpc_url
+                .as_deref()
+                .ok_or("--evm-rpc-url required for --backend evm")?;
+            let contract = args
+                .evm_contract
+                .as_deref()
+                .ok_or("--evm-contract required for --backend evm")?;
+            Arc::new(EvmLeaseRegistryBackend::attach(rpc, contract, &args.evm_sender))
+        }
         _ => Arc::new(LocalWormBackend::new(args.log_dir.join("backend"))?),
     };
-    backend.register_lease(&lease, now_ms())?;
+    if !args.skip_register {
+        backend.register_lease(&lease, now_ms())?;
+    }
 
     let gw = WitnessGateway::new(
         GatewayConfig {
@@ -56,6 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     gw.start()?;
+    gw.emit_heartbeat()?;
     eprintln!("witnessed-lease-gateway listening on {}", gw.socket_path().display());
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));

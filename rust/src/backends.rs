@@ -235,6 +235,7 @@ impl LocalJsonlBackend {
             state: Mutex::new(LocalState::default()),
         })
     }
+
 }
 
 impl AnchorBackend for LocalJsonlBackend {
@@ -418,6 +419,76 @@ impl LocalWormBackend {
             dir: dir.as_ref().to_path_buf(),
             state: Mutex::new(LocalState::default()),
         })
+    }
+}
+
+impl LocalWormBackend {
+    /// Seal the final tail of receipts for a revoked lease (at most once).
+    pub fn close_revoked_epoch(
+        &self,
+        lease_id: &str,
+        merkle_root: &str,
+        receipt_count: u32,
+        last_receipt_hash: &str,
+        timestamp_ms: u64,
+    ) -> Result<EpochAnchor, BackendError> {
+        let mut st = self.state.lock().unwrap();
+        let (prev_epoch_count, prev_root, prev_receipt_count) = {
+            let eps = st.epochs.get(lease_id);
+            let count = eps.map(|v| v.len() as u64).unwrap_or(0);
+            let last_root = eps
+                .and_then(|v| v.last())
+                .map(|e| e.merkle_root.clone())
+                .unwrap_or_else(|| GENESIS_HASH.to_string());
+            let last_rc = eps
+                .and_then(|v| v.last())
+                .map(|e| e.receipt_count)
+                .unwrap_or(0);
+            (count, last_root, last_rc)
+        };
+        let rec = st
+            .leases
+            .get_mut(lease_id)
+            .ok_or_else(|| BackendError::LeaseNotFound(lease_id.to_string()))?;
+        if !rec.revoked {
+            return Err(BackendError::Protocol("lease is not revoked".into()));
+        }
+        if rec.closed {
+            return Err(BackendError::Protocol("revoked epoch already anchored".into()));
+        }
+        if merkle_root.is_empty() || last_receipt_hash.is_empty() {
+            return Err(BackendError::Protocol(
+                "empty merkle_root or last_receipt_hash".into(),
+            ));
+        }
+        if (receipt_count as u64) < prev_receipt_count {
+            return Err(BackendError::Protocol("receipt_count regression".into()));
+        }
+        let hb_seq = rec.last_heartbeat_seq.max(1);
+        rec.last_heartbeat_seq = hb_seq;
+        rec.closed = true;
+        rec.closed_at_ms = Some(timestamp_ms);
+
+        let anchor = EpochAnchor {
+            lease_id: lease_id.to_string(),
+            epoch_index: prev_epoch_count,
+            merkle_root: merkle_root.to_string(),
+            prev_root,
+            receipt_count: receipt_count as u64,
+            heartbeat_seq: hb_seq,
+            timestamp_ms,
+            consistency_proof: None,
+            sth: None,
+        };
+        st.epochs
+            .entry(lease_id.to_string())
+            .or_default()
+            .push(anchor.clone());
+        append_jsonl(
+            &self.dir.join("anchors.jsonl"),
+            &json!({"op": "close_revoked_epoch", "last_receipt_hash": last_receipt_hash, "epoch": anchor}),
+        )?;
+        Ok(anchor)
     }
 }
 
@@ -1085,6 +1156,17 @@ impl EvmLeaseRegistryBackend {
         Ok((backend, gas_rec))
     }
 
+    pub fn attach(rpc_url: &str, contract_address: &str, sender_address: &str) -> Self {
+        Self {
+            rpc_url: rpc_url.to_string(),
+            contract_address: contract_address.to_string(),
+            sender_address: sender_address.to_string(),
+            tx_lock: Mutex::new(()),
+            gas_log: Mutex::new(Vec::new()),
+            issuer_pubkeys: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     pub fn contract_address(&self) -> &str {
         &self.contract_address
     }
@@ -1165,6 +1247,24 @@ impl EvmLeaseRegistryBackend {
             .ok_or_else(|| BackendError::Rpc("eth_call returned non-string".into()))?;
         let clean = s.strip_prefix("0x").unwrap_or(s);
         Ok(hex::decode(clean)?)
+    }
+
+    pub fn close_revoked_epoch(
+        &self,
+        lease_id: &str,
+        merkle_root: &str,
+        receipt_count: u32,
+        last_receipt_hash: &str,
+    ) -> Result<GasRecord, BackendError> {
+        let mut data = Vec::with_capacity(4 + 4 * 32);
+        data.extend_from_slice(&fn_selector(
+            "closeRevokedEpoch(bytes32,bytes32,uint32,bytes32)",
+        ));
+        data.extend_from_slice(&lease_id_to_bytes32(lease_id));
+        data.extend_from_slice(&hex_or_hash_to_bytes32(merkle_root));
+        data.extend_from_slice(&pad_u64(receipt_count as u64));
+        data.extend_from_slice(&hex_or_hash_to_bytes32(last_receipt_hash));
+        self.send_tx("closeRevokedEpoch", &data, lease_id, None)
     }
 
     pub fn permissionless_revoke(

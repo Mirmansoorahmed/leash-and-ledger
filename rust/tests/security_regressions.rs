@@ -59,6 +59,8 @@ fn make_lease(
         purpose: "security-regression".into(),
         allowed_tools: vec!["read_file".into(), "write_file".into(), "compute_hash".into()],
         allowed_paths: vec![".".into()],
+        read_paths: vec![],
+        write_paths: vec![],
         allowed_domains: vec![],
         max_calls: 10,
         max_denied_calls: 5,
@@ -828,4 +830,265 @@ fn test_live_anvil_b3_rust_tcb_end_to_end() {
     assert!(rec2.revoked);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+// ============================================================================
+// Live-Run Fix 1: Separate read_paths and write_paths Enforcement
+// ============================================================================
+#[test]
+fn test_read_write_path_separation() {
+    let root = temp_dir("rw-split");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(ws.join("output")).unwrap();
+    fs::write(ws.join("docs/q4_revenue.txt"), "EUR 4,820,000").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (gw_sk, _gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+    let lease = TaskLease {
+        lease_id: "rw-split-1".into(),
+        parent_lease_id: None,
+        issuer_pubkey: String::new(),
+        agent_id: "agent-rw-test".into(),
+        purpose: "read-write-separation".into(),
+        allowed_tools: vec!["read_file".into(), "write_file".into(), "list_dir".into()],
+        allowed_paths: vec![],
+        read_paths: vec!["docs".into()],
+        write_paths: vec!["output".into()],
+        allowed_domains: vec![],
+        max_calls: 10,
+        max_denied_calls: 10,
+        issued_at_ms: now - 1_000,
+        expires_at_ms: now + 60_000,
+        heartbeat_interval_ms: 10_000,
+        grace_period_ms: 5_000,
+        workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+        signature: String::new(),
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease,
+            trusted_issuer_pubkeys: vec![issuer_pk],
+            gateway_signing_key: gw_sk,
+            workspace_dir: ws.clone(),
+            log_dir: log,
+            socket_path: root.join("gw.sock"),
+        },
+        backend,
+    )
+    .unwrap();
+
+    let r_ok = gw
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "docs/q4_revenue.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r_ok.decision, Decision::Allow);
+
+    let w_deny = gw
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({"path": "docs/q4_revenue.txt", "content": "POISONED"}),
+        })
+        .unwrap();
+    assert_eq!(w_deny.decision, Decision::Deny);
+    assert_eq!(w_deny.reason, "path_not_allowed");
+    assert_eq!(fs::read_to_string(ws.join("docs/q4_revenue.txt")).unwrap(), "EUR 4,820,000");
+
+    let w_ok = gw
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({"path": "output/summary.txt", "content": "EUR 4,820,000"}),
+        })
+        .unwrap();
+    assert_eq!(w_ok.decision, Decision::Allow);
+}
+
+// ============================================================================
+// Live-Run Fix 2: Safe list_dir via openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+// ============================================================================
+#[test]
+fn test_list_dir_safe_and_symlink_blocked() {
+    let root = temp_dir("listdir");
+    let ws = root.join("workspace");
+    let outside = root.join("outside_secrets");
+    let log = root.join("ledger");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(ws.join("docs/a.txt"), "a").unwrap();
+    fs::write(ws.join("docs/b.txt"), "b").unwrap();
+    fs::write(outside.join("secret.txt"), "TOP_SECRET").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (gw_sk, _gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+    let lease = TaskLease {
+        lease_id: "listdir-1".into(),
+        parent_lease_id: None,
+        issuer_pubkey: String::new(),
+        agent_id: "agent-listdir".into(),
+        purpose: "safe-list-dir".into(),
+        allowed_tools: vec!["list_dir".into(), "read_file".into()],
+        allowed_paths: vec![],
+        read_paths: vec!["docs".into()],
+        write_paths: vec![],
+        allowed_domains: vec![],
+        max_calls: 10,
+        max_denied_calls: 10,
+        issued_at_ms: now - 1_000,
+        expires_at_ms: now + 60_000,
+        heartbeat_interval_ms: 10_000,
+        grace_period_ms: 5_000,
+        workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+        signature: String::new(),
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+
+    symlink(&outside, ws.join("docs/link_to_outside_dir")).unwrap();
+
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease,
+            trusted_issuer_pubkeys: vec![issuer_pk],
+            gateway_signing_key: gw_sk,
+            workspace_dir: ws,
+            log_dir: log,
+            socket_path: root.join("gw.sock"),
+        },
+        backend,
+    )
+    .unwrap();
+
+    let ok_resp = gw
+        .handle_request(ToolRequest {
+            tool: "list_dir".into(),
+            args: json!({"path": "docs"}),
+        })
+        .unwrap();
+    assert_eq!(ok_resp.decision, Decision::Allow);
+    let entries = ok_resp.result["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|v| v == "a.txt"));
+    assert!(entries.iter().any(|v| v == "b.txt"));
+
+    let deny_resp = gw
+        .handle_request(ToolRequest {
+            tool: "list_dir".into(),
+            args: json!({"path": "docs/link_to_outside_dir"}),
+        })
+        .unwrap();
+    assert_eq!(deny_resp.decision, Decision::Deny);
+    assert_eq!(deny_resp.reason, "containment_blocked");
+}
+
+// ============================================================================
+// Live-Run Fix 3: closeRevokedEpoch Seals Revocation Tail (PASS) vs Truncated Tail (GAP)
+// ============================================================================
+#[test]
+fn test_close_revoked_epoch_seals_tail_vs_truncated_gap() {
+    let root = temp_dir("rev-seal");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("brief.txt"), "ok").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (gw_sk, gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+    let lease = make_lease("rev-seal-1", &issuer_sk, now, 60_000, &compute_directory_hash(&ws).unwrap());
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease: lease.clone(),
+            trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+            gateway_signing_key: gw_sk,
+            workspace_dir: ws,
+            log_dir: log.clone(),
+            socket_path: root.join("gw.sock"),
+        },
+        backend.clone(),
+    )
+    .unwrap();
+
+    gw.emit_heartbeat().unwrap();
+    let r1 = gw
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "brief.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r1.decision, Decision::Allow);
+
+    backend.revoke_lease(&lease.lease_id, "owner_emergency_kill", now + 500).unwrap();
+
+    let r2 = gw
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({"path": "out.txt", "content": "blocked"}),
+        })
+        .unwrap();
+    assert_eq!(r2.decision, Decision::Deny);
+    assert_eq!(r2.reason, "lease_inactive_or_revoked");
+
+    let receipts: Vec<Receipt> = load_jsonl(&log.join("receipts.jsonl")).unwrap();
+    let heartbeats: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+    let ks = KeyStore::open(log.join("keystore.json")).unwrap();
+    assert_eq!(receipts.len(), 2);
+
+    // Before sealing revocation tail: GAP
+    let rep_gap = verify_run(VerifyParams {
+        lease: &lease,
+        trusted_issuer_pubkeys: &[issuer_pk.clone()],
+        gateway_pubkey: &gw_pk,
+        trusted_log_pubkeys: &[],
+        receipts: &receipts,
+        heartbeats: &heartbeats,
+        backend: backend.as_ref(),
+        keystore: Some(&ks),
+        erasure_records: &[],
+        require_close_receipt: false,
+        evaluation_time_ms: Some(now + 1_000),
+    });
+    assert_eq!(rep_gap.verdict, Verdict::Gap);
+
+    // Seal final revoked epoch once
+    let hashes: Vec<String> = receipts.iter().map(|r| r.receipt_hash.clone()).collect();
+    let merkle_root = MerkleTree::from_receipt_hashes(&hashes).root_hex();
+    let last_hash = hashes.last().unwrap().clone();
+    backend
+        .close_revoked_epoch(&lease.lease_id, &merkle_root, receipts.len() as u32, &last_hash, now + 900)
+        .unwrap();
+
+    // Second close_revoked_epoch must fail
+    assert!(backend
+        .close_revoked_epoch(&lease.lease_id, &merkle_root, receipts.len() as u32, &last_hash, now + 950)
+        .is_err());
+
+    // Now verifier returns PASS
+    let rep_pass = verify_run(VerifyParams {
+        lease: &lease,
+        trusted_issuer_pubkeys: &[issuer_pk],
+        gateway_pubkey: &gw_pk,
+        trusted_log_pubkeys: &[],
+        receipts: &receipts,
+        heartbeats: &heartbeats,
+        backend: backend.as_ref(),
+        keystore: Some(&ks),
+        erasure_records: &[],
+        require_close_receipt: false,
+        evaluation_time_ms: Some(now + 1_000),
+    });
+    assert_eq!(rep_pass.verdict, Verdict::Pass, "details: {:?}", rep_pass.details);
 }

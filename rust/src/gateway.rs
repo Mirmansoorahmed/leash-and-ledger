@@ -7,10 +7,10 @@
 //! - Atomic receipt persistence + fsync before side effects (H-08)
 //! - Separate allowed_calls and denied_calls DoS caps (L-02)
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -205,6 +205,113 @@ fn open_fallback_nofollow(
         )));
     }
     Ok(fd)
+}
+
+/// Safely list a directory strictly beneath workspace_root_fd using Linux openat2
+/// with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS and O_DIRECTORY | O_NOFOLLOW.
+pub fn list_dir_beneath_no_symlinks(
+    root_fd: RawFd,
+    rel_path: &str,
+) -> Result<Vec<String>, GatewayError> {
+    let segs = normalize_scope_path(rel_path)
+        .map_err(|e| GatewayError::Containment(e.to_string()))?;
+    let joined = if segs.is_empty() {
+        ".".to_string()
+    } else {
+        segs.join("/")
+    };
+    let c_path = CString::new(joined.as_str())
+        .map_err(|_| GatewayError::Containment("null byte in path".into()))?;
+
+    let flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    let how = OpenHow {
+        flags,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root_fd,
+            c_path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+
+    let opened_fd: RawFd = if fd >= 0 {
+        fd as RawFd
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            let mut cur_fd = root_fd;
+            let mut owned: Vec<OwnedFd> = Vec::new();
+            for dir_seg in &segs {
+                let c_seg = CString::new(dir_seg.as_str())
+                    .map_err(|_| GatewayError::Containment("null byte".into()))?;
+                let next = unsafe {
+                    libc::openat(
+                        cur_fd,
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next < 0 {
+                    return Err(GatewayError::Containment(format!(
+                        "fallback openat blocked dir '{dir_seg}': {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                let o = unsafe { OwnedFd::from_raw_fd(next) };
+                cur_fd = o.as_raw_fd();
+                owned.push(o);
+            }
+            if segs.is_empty() {
+                let dup = unsafe { libc::openat(root_fd, c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+                if dup < 0 {
+                    return Err(GatewayError::Containment("failed to open workspace root".into()));
+                }
+                dup
+            } else {
+                owned.pop().unwrap().into_raw_fd()
+            }
+        } else {
+            return Err(GatewayError::Containment(format!(
+                "openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|O_DIRECTORY) blocked '{joined}': {err}"
+            )));
+        }
+    };
+
+    let dir_ptr = unsafe { libc::fdopendir(opened_fd) };
+    if dir_ptr.is_null() {
+        unsafe { libc::close(opened_fd) };
+        return Err(GatewayError::Containment(format!(
+            "fdopendir failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    const MAX_DIR_ENTRIES: usize = 1024;
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if let Ok(name) = name_c.to_str() {
+            if name != "." && name != ".." {
+                entries.push(name.to_string());
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    break;
+                }
+            }
+        }
+    }
+    unsafe { libc::closedir(dir_ptr) };
+    entries.sort();
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,8 +727,18 @@ fn handle_request_impl(
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if matches!(req.tool.as_str(), "read_file" | "write_file" | "compute_hash") {
-        match g.lease.is_path_allowed(rel_path) {
+    if matches!(req.tool.as_str(), "read_file" | "list_dir" | "compute_hash") {
+        let effective_rel = if req.tool == "list_dir" && rel_path.is_empty() {
+            "."
+        } else {
+            rel_path
+        };
+        match g.lease.is_read_path_allowed(effective_rel) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return deny(&mut g, "path_not_allowed"),
+        }
+    } else if req.tool == "write_file" {
+        match g.lease.is_write_path_allowed(rel_path) {
             Ok(true) => {}
             Ok(false) | Err(_) => return deny(&mut g, "path_not_allowed"),
         }
@@ -684,6 +801,32 @@ fn handle_request_impl(
             )?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
+            Ok(ToolResponse {
+                decision: Decision::Allow,
+                reason: "ok".into(),
+                seq: receipt.seq,
+                receipt_hash: receipt.receipt_hash,
+                result,
+            })
+        }
+        "list_dir" => {
+            let effective_rel = if rel_path.is_empty() { "." } else { rel_path };
+            let entries = match list_dir_beneath_no_symlinks(ws_fd, effective_rel) {
+                Ok(e) => e,
+                Err(_) => return deny(&mut g, "containment_blocked"),
+            };
+            let result = json!({"entries": entries});
+            g.allowed_calls += 1;
+            let receipt = persist_receipt_locked(
+                &mut g,
+                EventKind::ToolCall {
+                    tool_name: req.tool.clone(),
+                    decision: Decision::Allow,
+                    reason: "ok".into(),
+                },
+                &req.args,
+                &result,
+            )?;
             Ok(ToolResponse {
                 decision: Decision::Allow,
                 reason: "ok".into(),

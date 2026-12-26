@@ -41,6 +41,7 @@ contract LeaseRegistry {
     mapping(address => bool) public watchdogs;
     mapping(bytes32 => LeaseState) private _leases;
     mapping(bytes32 => EpochRecord[]) private _epochs;
+    mapping(bytes32 => bool) public finalRevokedEpochAnchored;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event WatchdogUpdated(address indexed watchdog, bool authorized);
@@ -73,6 +74,14 @@ contract LeaseRegistry {
         address indexed revokedBy,
         uint64 revokedAt
     );
+    event RevokedEpochAnchored(
+        bytes32 indexed leaseId,
+        uint64 indexed epochIndex,
+        bytes32 merkleRoot,
+        uint32 receiptCount,
+        bytes32 lastReceiptHash,
+        uint64 anchoredAt
+    );
     event LeaseClosed(
         bytes32 indexed leaseId,
         bytes32 finalMerkleRoot,
@@ -95,6 +104,8 @@ contract LeaseRegistry {
     error HeartbeatSeqNotMonotonic(uint64 previous, uint64 provided);
     error LivenessWindowNotExpired();
     error FinalStateMismatch();
+    error LeaseNotRevoked();
+    error RevokedEpochAlreadyAnchored();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -274,6 +285,56 @@ contract LeaseRegistry {
         st.revokedAt = nowTs;
 
         emit LeaseRevoked(leaseId, effectiveReason, msg.sender, nowTs);
+    }
+
+    /// @notice Seal the final tail of receipts for a revoked lease (at most once).
+    function closeRevokedEpoch(
+        bytes32 leaseId,
+        bytes32 merkleRoot,
+        uint32 receiptCount,
+        bytes32 lastReceiptHash
+    ) external onlyAuthorized {
+        LeaseState storage st = _leases[leaseId];
+        if (!st.exists) revert LeaseNotFound();
+        if (!st.revoked) revert LeaseNotRevoked();
+        if (finalRevokedEpochAnchored[leaseId]) revert RevokedEpochAlreadyAnchored();
+        if (merkleRoot == bytes32(0) || lastReceiptHash == bytes32(0)) {
+            revert InvalidMerkleRoot();
+        }
+        if (uint64(receiptCount) < st.latestReceiptCount) {
+            revert ReceiptCountRegression(st.latestReceiptCount, uint64(receiptCount));
+        }
+
+        uint64 epochIndex = st.epochCount;
+        bytes32 prevRoot = st.latestMerkleRoot;
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 hbSeq = st.lastHeartbeatSeq == 0 ? 1 : st.lastHeartbeatSeq;
+
+        finalRevokedEpochAnchored[leaseId] = true;
+        st.latestMerkleRoot = merkleRoot;
+        st.latestReceiptCount = uint64(receiptCount);
+        st.epochCount = epochIndex + 1;
+        st.lastHeartbeatSeq = hbSeq;
+
+        _epochs[leaseId].push(
+            EpochRecord({
+                epochIndex: epochIndex,
+                merkleRoot: merkleRoot,
+                prevRoot: prevRoot,
+                receiptCount: uint64(receiptCount),
+                heartbeatSeq: hbSeq,
+                anchoredAt: nowTs
+            })
+        );
+
+        emit RevokedEpochAnchored(
+            leaseId,
+            epochIndex,
+            merkleRoot,
+            receiptCount,
+            lastReceiptHash,
+            nowTs
+        );
     }
 
     /// @notice Gracefully close an active lease whose final epoch has already been anchored.

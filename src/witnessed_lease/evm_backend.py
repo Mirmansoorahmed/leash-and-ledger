@@ -354,6 +354,27 @@ class EvmLeaseRegistryBackend(AnchorBackend):
         self._revocation_reasons[lease_id] = reason
         return rec
 
+    def close_revoked_epoch(
+        self,
+        *,
+        lease_id: str,
+        merkle_root: str,
+        receipt_count: int,
+        last_receipt_hash: str,
+    ) -> GasRecord:
+        """Seal the final tail of receipts for a revoked lease (at most once)."""
+        lease_key = lease_id_to_bytes32(lease_id)
+        return self._call_tx(
+            "closeRevokedEpoch",
+            self.contract.functions.closeRevokedEpoch(
+                lease_key,
+                hex_or_hash_to_bytes32(merkle_root),
+                int(receipt_count),
+                hex_or_hash_to_bytes32(last_receipt_hash),
+            ),
+            lease_id=lease_id,
+        )
+
     def close_lease(
         self,
         lease_id: str,

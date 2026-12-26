@@ -185,6 +185,10 @@ pub struct TaskLease {
     pub purpose: String,
     pub allowed_tools: Vec<String>,
     pub allowed_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_paths: Vec<String>,
     pub allowed_domains: Vec<String>,
     pub max_calls: u64,
     #[serde(default = "default_max_denied_calls")]
@@ -252,6 +256,12 @@ impl TaskLease {
         for p in &self.allowed_paths {
             normalize_scope_path(p)?;
         }
+        for p in &self.read_paths {
+            normalize_scope_path(p)?;
+        }
+        for p in &self.write_paths {
+            normalize_scope_path(p)?;
+        }
         if !trusted_issuer_pubkeys
             .iter()
             .any(|k| k.eq_ignore_ascii_case(&self.issuer_pubkey))
@@ -276,18 +286,46 @@ impl TaskLease {
         Ok(())
     }
 
-    pub fn is_path_allowed(&self, rel_path: &str) -> Result<bool, LeaseError> {
+    pub fn effective_read_paths(&self) -> &[String] {
+        if self.read_paths.is_empty() {
+            &self.allowed_paths
+        } else {
+            &self.read_paths
+        }
+    }
+
+    pub fn effective_write_paths(&self) -> &[String] {
+        if self.write_paths.is_empty() {
+            &self.allowed_paths
+        } else {
+            &self.write_paths
+        }
+    }
+
+    fn check_path_against(scopes: &[String], rel_path: &str) -> Result<bool, LeaseError> {
         let target = normalize_scope_path(rel_path)?;
-        if self.allowed_paths.is_empty() {
+        if scopes.is_empty() {
             return Ok(false);
         }
-        for scope in &self.allowed_paths {
+        for scope in scopes {
             let parent = normalize_scope_path(scope)?;
             if path_is_within_scope(&parent, &target) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    pub fn is_path_allowed(&self, rel_path: &str) -> Result<bool, LeaseError> {
+        Self::check_path_against(&self.allowed_paths, rel_path)
+    }
+
+    pub fn is_read_path_allowed(&self, rel_path: &str) -> Result<bool, LeaseError> {
+        Self::check_path_against(self.effective_read_paths(), rel_path)
+    }
+
+    pub fn is_write_path_allowed(&self, rel_path: &str) -> Result<bool, LeaseError> {
+        Self::check_path_against(self.effective_write_paths(), rel_path)
     }
 
     pub fn is_tool_allowed(&self, tool: &str) -> bool {
@@ -338,6 +376,33 @@ pub fn validate_narrowing(parent: &TaskLease, child: &TaskLease) -> Result<(), L
         if !covered {
             return Err(LeaseError::NarrowingViolation(format!(
                 "path '{cp}' widens parent allowed_paths"
+            )));
+        }
+    }
+
+    let parent_r_scopes: Vec<Vec<String>> = parent
+        .effective_read_paths()
+        .iter()
+        .map(|p| normalize_scope_path(p))
+        .collect::<Result<_, _>>()?;
+    for cp in child.effective_read_paths() {
+        let child_segs = normalize_scope_path(cp)?;
+        if !parent_r_scopes.iter().any(|ps| path_is_within_scope(ps, &child_segs)) {
+            return Err(LeaseError::NarrowingViolation(format!(
+                "read_path '{cp}' widens parent read scope"
+            )));
+        }
+    }
+    let parent_w_scopes: Vec<Vec<String>> = parent
+        .effective_write_paths()
+        .iter()
+        .map(|p| normalize_scope_path(p))
+        .collect::<Result<_, _>>()?;
+    for cp in child.effective_write_paths() {
+        let child_segs = normalize_scope_path(cp)?;
+        if !parent_w_scopes.iter().any(|ps| path_is_within_scope(ps, &child_segs)) {
+            return Err(LeaseError::NarrowingViolation(format!(
+                "write_path '{cp}' widens parent write scope"
             )));
         }
     }

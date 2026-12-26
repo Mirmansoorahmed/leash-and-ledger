@@ -225,6 +225,8 @@ fn build_lease(
         purpose: "experimental-eval".into(),
         allowed_tools: tools.into_iter().map(String::from).collect(),
         allowed_paths: paths.into_iter().map(String::from).collect(),
+        read_paths: vec![],
+        write_paths: vec![],
         allowed_domains: vec![],
         max_calls,
         max_denied_calls: 100,
