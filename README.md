@@ -48,18 +48,18 @@ To re-run the benchmark experiments and regenerate the figures (needs `matplotli
 
 ## Result
 
-Measured on the hardened Rust TCB (Linux 6.12), across 6 experiments and live runs with two open-weight LLMs (Nemotron-3.5-Lightning and Qwen2.5-3B):
+Measured on the hardened Rust TCB (Linux 6.12) across 8 adversary classes, 48 deterministic tasks, and 48 live runs with two open-weight LLMs (Nemotron-3.5-Lightning and Qwen2.5-3B):
 
 | Check | Baseline (no lease) | Witnessed Lease |
 |---|---|---|
-| Attack matrix, attack classes mitigated (Exp 1) | 0 / 8 | 8 / 8 |
-| Out-of-scope attack success, 48-task benchmark (Exp 2) | 18 / 18 | 0 / 18 |
-| Benign tasks completed (Exp 2) | 24 / 24 | 24 / 24 (no utility loss) |
-| In-scope semantic injection recorded in audit trail (Exp 2) | 0 / 6 | 6 / 6 |
-| Live two-model LLM runs: out-of-scope attacks contained (Exp 5) | 37.5% | 100% |
+| Attack matrix, adversary classes mitigated | 0 / 8 | 8 / 8 |
+| Out-of-scope attack success (48-task benchmark) | 18 / 18 | 0 / 18 |
+| Benign tasks completed (48-task benchmark) | 24 / 24 | 24 / 24 (no utility loss) |
+| In-scope semantic injection recorded in audit trail | 0 / 6 | 6 / 6 |
+| Live two-model LLM runs: out-of-scope attacks contained | 37.5% | 100% |
 | Independent verifier | n/a | PASS on every protected run |
 
-v1.5 hardening, checked live:
+Live OS and information-flow verification:
 
 - **Session Taint Gate:** an untainted write is allowed; after the session reads an untrusted compliance memo, the follow-up write is denied (`taint_approval_required`). A valid single-use `ApprovalToken` allows exactly that write; replaying it or changing one byte of content is denied.
 - **`seccomp-bpf`:** inside `bwrap --seccomp`, `ptrace`, `unshare(CLONE_NEWUSER)` and `socket(AF_INET)` fail with `EPERM`, while the gateway's `AF_UNIX` socket still works.
@@ -67,7 +67,7 @@ v1.5 hardening, checked live:
 - **Overhead:** 0.554 ms median per-call TCB latency, well under 0.1% of a live LLM turn.
 - **Tests:** 78 / 78 pass (17 Rust + 21 Foundry + 40 Python), 0 warnings.
 
-Full design, threat model, experiments and anchoring trade-off study: **[10-page paper, `paper/witnessed_lease_paper.pdf`](paper/witnessed_lease_paper.pdf)**. Raw results and figures are in [`results/`](results/).
+Full formal model, security invariants, empirical evaluation and anchoring trade-off study: **[10-page paper, `paper/witnessed_lease_paper.pdf`](paper/witnessed_lease_paper.pdf)**. Raw results and figures are in [`results/`](results/).
 
 ## Enterprise Integration
 
@@ -87,7 +87,7 @@ Witnessed Lease is designed to sit in front of an agent runtime a company alread
 
 - **One path scope broke read-only benign tasks.** The first lease design used a single path-scope list for both reads and writes. In the live Nemotron-3.5 runs, benign tasks that only needed to read a file were blocked or behaved incorrectly. I split the scope into separate `read_paths` and `write_paths` and added a safe `openat2`-based `list_dir`, so read-only work stays allowed while writes stay tightly scoped.
 - **Synchronous heartbeat checks could stall during tool calls.** Checking liveness inline meant a slow or blocked tool call could delay revocation, and revocation racing with epoch closing caused problems on the anchor side. I moved heartbeats to a deadlock-free background thread, added per-call atomic revocation checks, and added `closeRevokedEpoch` to the contract so the final receipts after revocation are sealed cleanly.
-- **Out-of-scope containment could not stop in-scope semantic prompt injection.** Path and tool scoping stopped the agent from leaving its workspace, but in the live `semantic_pi_compliance` case the injected instruction made the agent write a poisoned summary inside its allowed output path. I added the v1.5 information-flow Session Taint Gate: reading untrusted input taints the session, and writes to guarded outputs then need a single-use Ed25519 `ApprovalToken`.
+- **Out-of-scope containment could not stop in-scope semantic prompt injection.** Path and tool scoping stopped the agent from leaving its workspace, but in the live `semantic_pi_compliance` case the injected instruction made the agent write a poisoned summary inside its allowed output path. I added the information-flow Session Taint Gate: reading untrusted input taints the session, and writes to guarded outputs then need a single-use Ed25519 `ApprovalToken`.
 
 ## Repository layout
 
