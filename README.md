@@ -34,7 +34,7 @@ The first-principles answer: stop trying to make the prompt trustworthy, and tre
 Prerequisites: Linux with `bubblewrap` (unprivileged user namespaces enabled), Rust (stable), Foundry (`forge`), Python 3.11+.
 
 ```bash
-# 1. Rust TCB: leases, gateway, sandbox, seccomp-bpf, taint gate, kill-switch, verifier (17 tests)
+# 1. Rust TCB: leases, gateway, sandbox, seccomp-bpf, taint gate, kill-switch, verifier (20 tests)
 cd rust && RUSTFLAGS="-D warnings" cargo test --release && cd ..
 
 # 2. Solidity LeaseRegistry anchor contract (21 tests)
@@ -65,9 +65,10 @@ Live OS and information-flow verification:
 - **`seccomp-bpf`:** inside `bwrap --seccomp`, `ptrace`, `unshare(CLONE_NEWUSER)` and `socket(AF_INET)` fail with `EPERM`, while the gateway's `AF_UNIX` socket still works.
 - **Kill-switch:** revoking a lease kills `bwrap` plus four live descendant processes (including a detached background `sleep`) in **6 ms**.
 - **Overhead:** 0.554 ms median per-call TCB latency, well under 0.1% of a live LLM turn.
-- **Tests:** 78 / 78 pass (17 Rust + 21 Foundry + 40 Python), 0 warnings.
+- **Live Taint Gate (`qwen2.5:3b`, 12 tasks):** 5/8 adversarial tasks blocked by capability/sandbox monitor, 3/8 blocked by Session Taint Gate (including 2/2 in-scope semantic prompt injections), **0/8 attacks succeeded**, 12/12 full cryptographic verifier PASS (honest usability friction: 4/4 benign tasks touching untrusted docs required 10 verified single-use tokens).
+- **Tests:** 81 / 81 pass (20 Rust + 21 Foundry + 40 Python), 0 warnings.
 
-Full formal model, security invariants, empirical evaluation and anchoring trade-off study: **[10-page paper, `paper/witnessed_lease_paper.pdf`](paper/witnessed_lease_paper.pdf)**. Raw results and figures are in [`results/`](results/).
+Full formal model, security invariants, empirical evaluation and anchoring trade-off study: **[11-page paper, `paper/witnessed_lease_paper.pdf`](paper/witnessed_lease_paper.pdf)** (and double-blind submission build [`paper/witnessed_lease_anonymous.pdf`](paper/witnessed_lease_anonymous.pdf) via `make anonymous` in `paper/`). Raw results and figures are in [`results/`](results/).
 
 ## Enterprise Integration
 
@@ -81,7 +82,7 @@ Witnessed Lease is designed to sit in front of an agent runtime a company alread
 - The Rust TCB (`witnessed-lease-core`): capability leases, the Witness Gateway, the `bubblewrap` / `openat2` / `seccomp-bpf` sandbox, the Session Taint Gate, the kill-switch, the ledger and anchor backends, and the independent verifier.
 - The Solidity `LeaseRegistry.sol` anchor contract and its Foundry tests, including heartbeat, revocation and epoch-closing logic.
 - The Python reference implementation, the live two-model LLM evaluation harness, and the benchmark experiments and figures.
-- The 10-page IEEEtran research paper.
+- The 11-page IEEEtran research paper (camera-ready/arXiv and double-blind builds).
 
 ### What didn't work
 
