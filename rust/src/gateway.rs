@@ -28,7 +28,9 @@ use thiserror::Error;
 use crate::backends::AnchorBackend;
 use crate::crypto::{encrypt_payload, KeyStore};
 use crate::lease::{canonical_json, normalize_scope_path, now_ms, sha256_hex, ApprovalToken, TaskLease};
-use crate::ledger::{Decision, EventKind, Heartbeat, Receipt, TaintMetadata, GENESIS_HASH};
+use crate::ledger::{
+    fold_taint_root, Decision, EventKind, Heartbeat, Receipt, TaintMetadata, GENESIS_HASH,
+};
 use crate::sandbox::{KillSwitchReport, ProcessKillHandle};
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -341,6 +343,23 @@ pub struct GatewayConfig {
     pub socket_path: PathBuf,
 }
 
+/// Durable crash/restart-resilient session state persisted atomically beside the ledger.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSessionState {
+    lease_id: String,
+    seq: u64,
+    hb_seq: u64,
+    allowed_calls: u64,
+    denied_calls: u64,
+    bytes_written: u64,
+    prev_hash: String,
+    closed: bool,
+    tainted: bool,
+    taint_root_hash: String,
+    taint_sources: Vec<(String, String)>,
+    used_approval_nonces: Vec<String>,
+}
+
 struct GatewayInner {
     lease: TaskLease,
     gateway_sk: SigningKey,
@@ -351,6 +370,7 @@ struct GatewayInner {
     hb_seq: u64,
     allowed_calls: u64,
     denied_calls: u64,
+    bytes_written: u64,
     prev_hash: String,
     closed: bool,
     // Information-Flow Session Taint Gate state
@@ -408,22 +428,59 @@ impl WitnessGateway {
         let keystore = KeyStore::open(cfg.log_dir.join("keystore.json"))
             .map_err(|e| GatewayError::Crypto(e.to_string()))?;
 
-        let inner = GatewayInner {
-            lease: cfg.lease,
-            gateway_sk: cfg.gateway_signing_key,
-            workspace_fd,
-            log_dir: cfg.log_dir,
-            keystore,
-            seq: 0,
-            hb_seq: 0,
-            allowed_calls: 0,
-            denied_calls: 0,
-            prev_hash: GENESIS_HASH.to_string(),
-            closed: false,
-            tainted: false,
-            taint_root_hash: GENESIS_HASH.to_string(),
-            taint_sources: Vec::new(),
-            used_approval_nonces: HashSet::new(),
+        let state_path = cfg.log_dir.join("session_state.json");
+        let restored: Option<PersistedSessionState> = if state_path.exists() {
+            let raw = fs::read_to_string(&state_path)?;
+            let parsed: PersistedSessionState = serde_json::from_str(&raw)
+                .map_err(|e| GatewayError::Ledger(format!("corrupt session_state.json: {e}")))?;
+            if parsed.lease_id != cfg.lease.lease_id {
+                return Err(GatewayError::Lease(format!(
+                    "session_state lease_id mismatch: expected {}, got {}",
+                    cfg.lease.lease_id, parsed.lease_id
+                )));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let inner = match restored {
+            Some(st) => GatewayInner {
+                lease: cfg.lease,
+                gateway_sk: cfg.gateway_signing_key,
+                workspace_fd,
+                log_dir: cfg.log_dir,
+                keystore,
+                seq: st.seq,
+                hb_seq: st.hb_seq,
+                allowed_calls: st.allowed_calls,
+                denied_calls: st.denied_calls,
+                bytes_written: st.bytes_written,
+                prev_hash: st.prev_hash,
+                closed: st.closed,
+                tainted: st.tainted,
+                taint_root_hash: st.taint_root_hash,
+                taint_sources: st.taint_sources,
+                used_approval_nonces: st.used_approval_nonces.into_iter().collect(),
+            },
+            None => GatewayInner {
+                lease: cfg.lease,
+                gateway_sk: cfg.gateway_signing_key,
+                workspace_fd,
+                log_dir: cfg.log_dir,
+                keystore,
+                seq: 0,
+                hb_seq: 0,
+                allowed_calls: 0,
+                denied_calls: 0,
+                bytes_written: 0,
+                prev_hash: GENESIS_HASH.to_string(),
+                closed: false,
+                tainted: false,
+                taint_root_hash: GENESIS_HASH.to_string(),
+                taint_sources: Vec::new(),
+                used_approval_nonces: HashSet::new(),
+            },
         };
 
         Ok(Self {
@@ -452,6 +509,12 @@ impl WitnessGateway {
     pub fn taint_state(&self) -> (bool, String) {
         let g = self.inner.lock().unwrap();
         (g.tainted, g.taint_root_hash.clone())
+    }
+
+    /// Return current (allowed_calls, denied_calls, bytes_written) counters.
+    pub fn session_stats(&self) -> (u64, u64, u64) {
+        let g = self.inner.lock().unwrap();
+        (g.allowed_calls, g.denied_calls, g.bytes_written)
     }
 
     /// Register a live sandbox process-tree handle so revocation or liveness expiry
@@ -688,6 +751,7 @@ impl WitnessGateway {
             serde_json::to_string(&hb).map_err(|e| GatewayError::Ledger(e.to_string()))?
         )?;
         f.sync_all()?;
+        persist_session_state_locked(&g)?;
 
         let _ = self
             .backend
@@ -834,7 +898,41 @@ fn persist_receipt_locked(
 
     g.prev_hash = receipt.receipt_hash.clone();
     g.seq += 1;
+    persist_session_state_locked(g)?;
     Ok(receipt)
+}
+
+/// Atomically persist durable session state (taint, nonces, budgets, sequence) via temp+fsync+rename.
+fn persist_session_state_locked(g: &GatewayInner) -> Result<(), GatewayError> {
+    let mut nonces: Vec<String> = g.used_approval_nonces.iter().cloned().collect();
+    nonces.sort();
+    let st = PersistedSessionState {
+        lease_id: g.lease.lease_id.clone(),
+        seq: g.seq,
+        hb_seq: g.hb_seq,
+        allowed_calls: g.allowed_calls,
+        denied_calls: g.denied_calls,
+        bytes_written: g.bytes_written,
+        prev_hash: g.prev_hash.clone(),
+        closed: g.closed,
+        tainted: g.tainted,
+        taint_root_hash: g.taint_root_hash.clone(),
+        taint_sources: g.taint_sources.clone(),
+        used_approval_nonces: nonces,
+    };
+    let tmp_path = g.log_dir.join("session_state.json.tmp");
+    let final_path = g.log_dir.join("session_state.json");
+    let bytes = serde_json::to_vec_pretty(&st)
+        .map_err(|e| GatewayError::Ledger(format!("serialize session_state failed: {e}")))?;
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::rename(&tmp_path, &final_path)?;
+    Ok(())
 }
 
 fn current_taint_meta(g: &GatewayInner) -> Option<TaintMetadata> {
@@ -849,9 +947,33 @@ fn current_taint_meta(g: &GatewayInner) -> Option<TaintMetadata> {
             taint_source_sha256: None,
             approval_token_hash: None,
             approval_nonce: None,
+            approval_token: None,
         })
     } else {
         None
+    }
+}
+
+fn record_taint_source_locked(
+    g: &mut GatewayInner,
+    rel_path: &str,
+    source_sha256: String,
+) -> TaintMetadata {
+    let norm_path = normalize_scope_path(rel_path)
+        .map(|v| v.join("/"))
+        .unwrap_or_else(|_| rel_path.to_string());
+    g.taint_root_hash = fold_taint_root(&g.taint_root_hash, &norm_path, &source_sha256);
+    g.tainted = true;
+    g.taint_sources
+        .push((norm_path.clone(), source_sha256.clone()));
+    TaintMetadata {
+        session_tainted: true,
+        taint_root_hash: g.taint_root_hash.clone(),
+        taint_source_path: Some(norm_path),
+        taint_source_sha256: Some(source_sha256),
+        approval_token_hash: None,
+        approval_nonce: None,
+        approval_token: None,
     }
 }
 
@@ -951,29 +1073,12 @@ fn handle_request_impl(
             }
 
             // Information-Flow Session Taint Gate: reading from untrusted_read_paths taints session
-            let mut taint_meta = current_taint_meta(&g);
-            if g.lease.is_untrusted_read_path(rel_path).unwrap_or(false) {
+            let taint_meta = if g.lease.is_untrusted_read_path(rel_path).unwrap_or(false) {
                 let content_sha256 = sha256_hex(content.as_bytes());
-                let norm_path = normalize_scope_path(rel_path)
-                    .map(|v| v.join("/"))
-                    .unwrap_or_else(|_| rel_path.to_string());
-                let chain_input = format!(
-                    "{}\0{}\0{}",
-                    g.taint_root_hash, norm_path, content_sha256
-                );
-                g.taint_root_hash = sha256_hex(chain_input.as_bytes());
-                g.tainted = true;
-                g.taint_sources
-                    .push((norm_path.clone(), content_sha256.clone()));
-                taint_meta = Some(TaintMetadata {
-                    session_tainted: true,
-                    taint_root_hash: g.taint_root_hash.clone(),
-                    taint_source_path: Some(norm_path),
-                    taint_source_sha256: Some(content_sha256),
-                    approval_token_hash: None,
-                    approval_nonce: None,
-                });
-            }
+                Some(record_taint_source_locked(&mut g, rel_path, content_sha256))
+            } else {
+                current_taint_meta(&g)
+            };
 
             let result = json!({"content": content});
             g.allowed_calls += 1;
@@ -1043,13 +1148,15 @@ fn handle_request_impl(
                 };
                 g.used_approval_nonces.insert(token.nonce.clone());
                 write_reason = "ok_approved".to_string();
+                let nonce = token.nonce.clone();
                 taint_meta = Some(TaintMetadata {
                     session_tainted: true,
                     taint_root_hash: g.taint_root_hash.clone(),
                     taint_source_path: None,
                     taint_source_sha256: None,
                     approval_token_hash: Some(token_hash),
-                    approval_nonce: Some(token.nonce),
+                    approval_nonce: Some(nonce),
+                    approval_token: Some(token),
                 });
             }
 
@@ -1061,6 +1168,7 @@ fn handle_request_impl(
             };
             let result = json!({"bytes_written": content.len()});
             g.allowed_calls += 1;
+            g.bytes_written += content.len() as u64;
             let receipt = persist_receipt_locked(
                 &mut g,
                 EventKind::ToolCall {
@@ -1088,7 +1196,14 @@ fn handle_request_impl(
                 Ok(e) => e,
                 Err(_) => return deny(&mut g, "containment_blocked"),
             };
-            let taint_meta = current_taint_meta(&g);
+            let taint_meta = if g.lease.is_untrusted_read_path(effective_rel).unwrap_or(false) {
+                let entries_canon = canonical_json(&json!(entries))
+                    .map_err(|e| GatewayError::Ledger(e.to_string()))?;
+                let entries_sha = sha256_hex(entries_canon.as_bytes());
+                Some(record_taint_source_locked(&mut g, effective_rel, entries_sha))
+            } else {
+                current_taint_meta(&g)
+            };
             let result = json!({"entries": entries});
             g.allowed_calls += 1;
             let receipt = persist_receipt_locked(
@@ -1119,8 +1234,12 @@ fn handle_request_impl(
             if file.read_to_end(&mut bytes).is_err() {
                 return deny(&mut g, "read_failed");
             }
-            let taint_meta = current_taint_meta(&g);
             let digest = sha256_hex(&bytes);
+            let taint_meta = if g.lease.is_untrusted_read_path(rel_path).unwrap_or(false) {
+                Some(record_taint_source_locked(&mut g, rel_path, digest.clone()))
+            } else {
+                current_taint_meta(&g)
+            };
             let result = json!({"sha256": digest});
             g.allowed_calls += 1;
             let receipt = persist_receipt_locked(

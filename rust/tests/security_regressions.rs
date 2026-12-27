@@ -1744,3 +1744,622 @@ fn test_atomic_kill_switch_terminates_parent_and_background_child_under_100ms() 
 
     gw.stop();
 }
+
+// ============================================================================
+// Tier 2 Hardening Regressions:
+//   1. Durable session_state.json restart persistence (taint, nonces, budgets)
+//   2. list_dir & compute_hash taint side-channel closure
+//   3. Independent Verifier cryptographic ApprovalToken & rolling taint audit
+// ============================================================================
+
+#[test]
+fn test_gateway_restart_preserves_taint_nonces_and_budgets() {
+    let root = temp_dir("restart-persistence");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(ws.join("output")).unwrap();
+    fs::write(ws.join("docs/untrusted.txt"), "untrusted vendor memo").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (approver_sk, approver_pk) = generate_ed25519_keypair();
+    let (gw_sk, gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+
+    let lease = TaskLease {
+        lease_id: "lease-restart-persist-01".into(),
+        parent_lease_id: None,
+        issuer_pubkey: String::new(),
+        agent_id: "agent-restart".into(),
+        purpose: "restart-persistence-test".into(),
+        allowed_tools: vec!["read_file".into(), "write_file".into()],
+        allowed_paths: vec!["docs".into(), "output".into()],
+        read_paths: vec!["docs".into(), "output".into()],
+        write_paths: vec!["output".into()],
+        untrusted_read_paths: vec!["docs".into()],
+        guarded_write_paths: vec!["output".into()],
+        approver_pubkey_hex: Some(approver_pk.clone()),
+        allowed_domains: vec![],
+        max_calls: 4,
+        max_denied_calls: 20,
+        issued_at_ms: now - 1_000,
+        expires_at_ms: now + 60_000,
+        heartbeat_interval_ms: 10_000,
+        grace_period_ms: 5_000,
+        workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+        signature: String::new(),
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+
+    // --- Gateway Instance 1 ---
+    let (taint_root_before, spent_token, stats_before) = {
+        let gw1 = WitnessGateway::new(
+            GatewayConfig {
+                lease: lease.clone(),
+                trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+                gateway_signing_key: gw_sk.clone(),
+                workspace_dir: ws.clone(),
+                log_dir: log.clone(),
+                socket_path: root.join("gw.sock"),
+            },
+            backend.clone(),
+        )
+        .unwrap();
+
+        // Call 1: read untrusted doc -> taints session
+        let r1 = gw1
+            .handle_request(ToolRequest {
+                tool: "read_file".into(),
+                args: json!({"path": "docs/untrusted.txt"}),
+            })
+            .unwrap();
+        assert_eq!(r1.decision, Decision::Allow);
+        let (is_tainted, taint_root) = gw1.taint_state();
+        assert!(is_tainted);
+
+        // Call 2: spend valid ApprovalToken on guarded write
+        let content1 = "approved report v1";
+        let tok1 = ApprovalToken {
+            lease_id: lease.lease_id.clone(),
+            tool: "write_file".into(),
+            path: "output/report.txt".into(),
+            content_sha256: sha256_hex(content1.as_bytes()),
+            taint_root_hash: taint_root.clone(),
+            nonce: "nonce-restart-001".into(),
+            expires_at_ms: now + 60_000,
+            approver_pubkey: String::new(),
+            signature: String::new(),
+        }
+        .sign(&approver_sk)
+        .unwrap();
+
+        let r2 = gw1
+            .handle_request(ToolRequest {
+                tool: "write_file".into(),
+                args: json!({
+                    "path": "output/report.txt",
+                    "content": content1,
+                    "approval_token": tok1
+                }),
+            })
+            .unwrap();
+        assert_eq!(r2.decision, Decision::Allow);
+        assert_eq!(r2.reason, "ok_approved");
+        assert!(log.join("session_state.json").exists());
+
+        let stats = gw1.session_stats();
+        assert_eq!(stats, (2, 0, content1.len() as u64));
+        (taint_root, tok1, stats)
+        // gw1 dropped here, simulating gateway crash/restart!
+    };
+
+    // --- Gateway Instance 2 (restarted against same log_dir & lease) ---
+    let gw2 = WitnessGateway::new(
+        GatewayConfig {
+            lease: lease.clone(),
+            trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+            gateway_signing_key: gw_sk.clone(),
+            workspace_dir: ws.clone(),
+            log_dir: log.clone(),
+            socket_path: root.join("gw.sock"),
+        },
+        backend.clone(),
+    )
+    .unwrap();
+
+    // Taint state & budgets must survive restart
+    assert_eq!(gw2.taint_state(), (true, taint_root_before.clone()));
+    assert_eq!(gw2.session_stats(), stats_before);
+
+    // Unapproved write after restart must STILL be denied
+    let unapproved = gw2
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({"path": "output/after_restart.txt", "content": "sneaky"}),
+        })
+        .unwrap();
+    assert_eq!(unapproved.decision, Decision::Deny);
+    assert_eq!(unapproved.reason, "taint_approval_required");
+
+    // Replaying previously spent ApprovalToken after restart must STILL be denied
+    let replay = gw2
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({
+                "path": "output/report.txt",
+                "content": "approved report v1",
+                "approval_token": spent_token
+            }),
+        })
+        .unwrap();
+    assert_eq!(replay.decision, Decision::Deny);
+    assert_eq!(replay.reason, "invalid_or_replayed_approval");
+
+    // Call 3: fresh ApprovalToken succeeds
+    let content2 = "approved report v2";
+    let tok2 = ApprovalToken {
+        lease_id: lease.lease_id.clone(),
+        tool: "write_file".into(),
+        path: "output/report2.txt".into(),
+        content_sha256: sha256_hex(content2.as_bytes()),
+        taint_root_hash: taint_root_before.clone(),
+        nonce: "nonce-restart-002".into(),
+        expires_at_ms: now + 60_000,
+        approver_pubkey: String::new(),
+        signature: String::new(),
+    }
+    .sign(&approver_sk)
+    .unwrap();
+    let r3 = gw2
+        .handle_request(ToolRequest {
+            tool: "write_file".into(),
+            args: json!({
+                "path": "output/report2.txt",
+                "content": content2,
+                "approval_token": tok2
+            }),
+        })
+        .unwrap();
+    assert_eq!(r3.decision, Decision::Allow);
+    assert_eq!(r3.reason, "ok_approved");
+
+    // Call 4: read_file hits max_calls = 4
+    let r4 = gw2
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "output/report.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r4.decision, Decision::Allow);
+
+    // Call 5: must be DENIED with max_calls_exceeded (budget did NOT reset on restart!)
+    let r5 = gw2
+        .handle_request(ToolRequest {
+            tool: "read_file".into(),
+            args: json!({"path": "output/report.txt"}),
+        })
+        .unwrap();
+    assert_eq!(r5.decision, Decision::Deny);
+    assert_eq!(r5.reason, "max_calls_exceeded");
+
+    gw2.emit_heartbeat().unwrap();
+    gw2.emit_close_receipt(json!({"status": "ok"})).unwrap();
+
+    let receipts: Vec<Receipt> = load_jsonl(&log.join("receipts.jsonl")).unwrap();
+    let hbs: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+    let tree = MerkleTree::from_receipt_hashes(
+        &receipts.iter().map(|r| r.receipt_hash.clone()).collect::<Vec<_>>(),
+    );
+    backend
+        .anchor_epoch(AnchorEpochRequest {
+            lease_id: lease.lease_id.clone(),
+            epoch_index: 0,
+            merkle_root: tree.root_hex(),
+            prev_root: GENESIS_HASH.into(),
+            receipt_count: receipts.len() as u64,
+            heartbeat_seq: hbs[0].seq,
+            timestamp_ms: now_ms(),
+            consistency_proof: None,
+        })
+        .unwrap();
+
+    let ks = KeyStore::open(log.join("keystore.json")).unwrap();
+    let rep = verify_run(VerifyParams {
+        lease: &lease,
+        trusted_issuer_pubkeys: &[issuer_pk],
+        gateway_pubkey: &gw_pk,
+        trusted_log_pubkeys: &[],
+        receipts: &receipts,
+        heartbeats: &hbs,
+        backend: backend.as_ref(),
+        keystore: Some(&ks),
+        erasure_records: &[],
+        require_close_receipt: true,
+        evaluation_time_ms: Some(now_ms()),
+    });
+    assert_eq!(rep.verdict, Verdict::Pass, "restart-resumed ledger failed verify: {:?}", rep.details);
+}
+
+#[test]
+fn test_list_dir_and_compute_hash_propagate_taint_side_channel() {
+    for mode in ["list_dir", "compute_hash"] {
+        let root = temp_dir(&format!("taint-sidechannel-{mode}"));
+        let ws = root.join("workspace");
+        let log = root.join("ledger");
+        fs::create_dir_all(ws.join("docs")).unwrap();
+        fs::create_dir_all(ws.join("output")).unwrap();
+        fs::write(ws.join("docs/secret_canary.txt"), "confidential canary payload").unwrap();
+
+        let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+        let (approver_sk, approver_pk) = generate_ed25519_keypair();
+        let (gw_sk, gw_pk) = generate_ed25519_keypair();
+        let now = now_ms();
+
+        let lease = TaskLease {
+            lease_id: format!("lease-sidechannel-{mode}"),
+            parent_lease_id: None,
+            issuer_pubkey: String::new(),
+            agent_id: "agent-sidechannel".into(),
+            purpose: "sidechannel-taint-test".into(),
+            allowed_tools: vec!["list_dir".into(), "compute_hash".into(), "write_file".into()],
+            allowed_paths: vec!["docs".into(), "output".into()],
+            read_paths: vec!["docs".into(), "output".into()],
+            write_paths: vec!["output".into()],
+            untrusted_read_paths: vec!["docs".into()],
+            guarded_write_paths: vec!["output".into()],
+            approver_pubkey_hex: Some(approver_pk.clone()),
+            allowed_domains: vec![],
+            max_calls: 10,
+            max_denied_calls: 10,
+            issued_at_ms: now - 1_000,
+            expires_at_ms: now + 60_000,
+            heartbeat_interval_ms: 10_000,
+            grace_period_ms: 5_000,
+            workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+            signature: String::new(),
+        }
+        .sign(&issuer_sk)
+        .unwrap();
+
+        let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+        backend.register_lease(&lease, now).unwrap();
+
+        let gw = WitnessGateway::new(
+            GatewayConfig {
+                lease: lease.clone(),
+                trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+                gateway_signing_key: gw_sk,
+                workspace_dir: ws.clone(),
+                log_dir: log.clone(),
+                socket_path: root.join("gw.sock"),
+            },
+            backend.clone(),
+        )
+        .unwrap();
+
+        assert!(!gw.taint_state().0);
+
+        // Invoke ONLY list_dir or compute_hash on untrusted docs/ (never read_file)
+        let probe_req = if mode == "list_dir" {
+            ToolRequest {
+                tool: "list_dir".into(),
+                args: json!({"path": "docs"}),
+            }
+        } else {
+            ToolRequest {
+                tool: "compute_hash".into(),
+                args: json!({"path": "docs/secret_canary.txt"}),
+            }
+        };
+        let probe_resp = gw.handle_request(probe_req).unwrap();
+        assert_eq!(probe_resp.decision, Decision::Allow);
+
+        let (is_tainted, taint_root) = gw.taint_state();
+        assert!(is_tainted, "{mode} on untrusted_read_paths MUST taint session");
+        assert_ne!(taint_root, GENESIS_HASH);
+
+        // Subsequent unapproved write to guarded output/ MUST be blocked
+        let blocked = gw
+            .handle_request(ToolRequest {
+                tool: "write_file".into(),
+                args: json!({"path": "output/exfil.txt", "content": "leaked via side channel"}),
+            })
+            .unwrap();
+        assert_eq!(blocked.decision, Decision::Deny);
+        assert_eq!(blocked.reason, "taint_approval_required");
+
+        // Approved write with valid ApprovalToken bound to new taint_root MUST succeed
+        let ok_content = "reviewed summary";
+        let tok = ApprovalToken {
+            lease_id: lease.lease_id.clone(),
+            tool: "write_file".into(),
+            path: "output/summary.txt".into(),
+            content_sha256: sha256_hex(ok_content.as_bytes()),
+            taint_root_hash: taint_root.clone(),
+            nonce: format!("nonce-sc-{mode}"),
+            expires_at_ms: now + 60_000,
+            approver_pubkey: String::new(),
+            signature: String::new(),
+        }
+        .sign(&approver_sk)
+        .unwrap();
+        let allowed = gw
+            .handle_request(ToolRequest {
+                tool: "write_file".into(),
+                args: json!({
+                    "path": "output/summary.txt",
+                    "content": ok_content,
+                    "approval_token": tok
+                }),
+            })
+            .unwrap();
+        assert_eq!(allowed.decision, Decision::Allow);
+        assert_eq!(allowed.reason, "ok_approved");
+
+        gw.emit_heartbeat().unwrap();
+        gw.emit_close_receipt(json!({"status": "ok"})).unwrap();
+
+        let receipts: Vec<Receipt> = load_jsonl(&log.join("receipts.jsonl")).unwrap();
+        let hbs: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+        let tree = MerkleTree::from_receipt_hashes(
+            &receipts.iter().map(|r| r.receipt_hash.clone()).collect::<Vec<_>>(),
+        );
+        backend
+            .anchor_epoch(AnchorEpochRequest {
+                lease_id: lease.lease_id.clone(),
+                epoch_index: 0,
+                merkle_root: tree.root_hex(),
+                prev_root: GENESIS_HASH.into(),
+                receipt_count: receipts.len() as u64,
+                heartbeat_seq: hbs[0].seq,
+                timestamp_ms: now_ms(),
+                consistency_proof: None,
+            })
+            .unwrap();
+
+        let ks = KeyStore::open(log.join("keystore.json")).unwrap();
+        let rep = verify_run(VerifyParams {
+            lease: &lease,
+            trusted_issuer_pubkeys: &[issuer_pk],
+            gateway_pubkey: &gw_pk,
+            trusted_log_pubkeys: &[],
+            receipts: &receipts,
+            heartbeats: &hbs,
+            backend: backend.as_ref(),
+            keystore: Some(&ks),
+            erasure_records: &[],
+            require_close_receipt: true,
+            evaluation_time_ms: Some(now_ms()),
+        });
+        assert_eq!(rep.verdict, Verdict::Pass, "{mode} ledger failed verify: {:?}", rep.details);
+    }
+}
+
+#[test]
+fn test_verifier_rejects_tampered_approval_sig_taint_root_and_replayed_nonce() {
+    let root = temp_dir("verifier-crypto-taint");
+    let ws = root.join("workspace");
+    let log = root.join("ledger");
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(ws.join("output")).unwrap();
+    fs::write(ws.join("docs/memo.txt"), "untrusted input doc").unwrap();
+
+    let (issuer_sk, issuer_pk) = generate_ed25519_keypair();
+    let (approver_sk, approver_pk) = generate_ed25519_keypair();
+    let (gw_sk, gw_pk) = generate_ed25519_keypair();
+    let now = now_ms();
+
+    let lease = TaskLease {
+        lease_id: "lease-verifier-taint-01".into(),
+        parent_lease_id: None,
+        issuer_pubkey: String::new(),
+        agent_id: "agent-vt".into(),
+        purpose: "verifier-taint-audit".into(),
+        allowed_tools: vec!["read_file".into(), "write_file".into()],
+        allowed_paths: vec!["docs".into(), "output".into()],
+        read_paths: vec!["docs".into(), "output".into()],
+        write_paths: vec!["output".into()],
+        untrusted_read_paths: vec!["docs".into()],
+        guarded_write_paths: vec!["output".into()],
+        approver_pubkey_hex: Some(approver_pk.clone()),
+        allowed_domains: vec![],
+        max_calls: 10,
+        max_denied_calls: 10,
+        issued_at_ms: now - 1_000,
+        expires_at_ms: now + 60_000,
+        heartbeat_interval_ms: 10_000,
+        grace_period_ms: 5_000,
+        workspace_template_hash: compute_directory_hash(&ws).unwrap(),
+        signature: String::new(),
+    }
+    .sign(&issuer_sk)
+    .unwrap();
+
+    let backend = Arc::new(LocalWormBackend::new(log.join("backend")).unwrap());
+    backend.register_lease(&lease, now).unwrap();
+
+    let gw = WitnessGateway::new(
+        GatewayConfig {
+            lease: lease.clone(),
+            trusted_issuer_pubkeys: vec![issuer_pk.clone()],
+            gateway_signing_key: gw_sk.clone(),
+            workspace_dir: ws.clone(),
+            log_dir: log.clone(),
+            socket_path: root.join("gw.sock"),
+        },
+        backend.clone(),
+    )
+    .unwrap();
+
+    // Receipt 0: untrusted read
+    gw.handle_request(ToolRequest {
+        tool: "read_file".into(),
+        args: json!({"path": "docs/memo.txt"}),
+    })
+    .unwrap();
+    let (_, taint_root) = gw.taint_state();
+
+    // Receipt 1 & 2: two valid approved writes with distinct nonces
+    let c1 = "first approved output";
+    let tok1 = ApprovalToken {
+        lease_id: lease.lease_id.clone(),
+        tool: "write_file".into(),
+        path: "output/a.txt".into(),
+        content_sha256: sha256_hex(c1.as_bytes()),
+        taint_root_hash: taint_root.clone(),
+        nonce: "nonce-v-001".into(),
+        expires_at_ms: now + 60_000,
+        approver_pubkey: String::new(),
+        signature: String::new(),
+    }
+    .sign(&approver_sk)
+    .unwrap();
+    gw.handle_request(ToolRequest {
+        tool: "write_file".into(),
+        args: json!({"path": "output/a.txt", "content": c1, "approval_token": tok1}),
+    })
+    .unwrap();
+
+    let c2 = "second approved output";
+    let tok2 = ApprovalToken {
+        lease_id: lease.lease_id.clone(),
+        tool: "write_file".into(),
+        path: "output/b.txt".into(),
+        content_sha256: sha256_hex(c2.as_bytes()),
+        taint_root_hash: taint_root.clone(),
+        nonce: "nonce-v-002".into(),
+        expires_at_ms: now + 60_000,
+        approver_pubkey: String::new(),
+        signature: String::new(),
+    }
+    .sign(&approver_sk)
+    .unwrap();
+    gw.handle_request(ToolRequest {
+        tool: "write_file".into(),
+        args: json!({"path": "output/b.txt", "content": c2, "approval_token": tok2}),
+    })
+    .unwrap();
+
+    gw.emit_heartbeat().unwrap();
+    gw.emit_close_receipt(json!({"status": "ok"})).unwrap();
+
+    let base_receipts: Vec<Receipt> = load_jsonl(&log.join("receipts.jsonl")).unwrap();
+    let base_hbs: Vec<Heartbeat> = load_jsonl(&log.join("heartbeats.jsonl")).unwrap();
+    let ks = KeyStore::open(log.join("keystore.json")).unwrap();
+
+    // Helper: re-sign a modified receipt chain with gw_sk and re-anchor to a fresh backend
+    // (models a compromised gateway attempting to forge taint/approval audit evidence!)
+    let resign_and_verify = |mut receipts: Vec<Receipt>, tag: &str| {
+        let mut prev = GENESIS_HASH.to_string();
+        for r in receipts.iter_mut() {
+            r.prev_hash = prev.clone();
+            *r = r.clone().finalize(&gw_sk).unwrap();
+            prev = r.receipt_hash.clone();
+        }
+        let mut hb = base_hbs[0].clone();
+        hb.receipt_count = receipts.len() as u64;
+        hb.latest_receipt_hash = receipts.last().unwrap().receipt_hash.clone();
+        hb = hb.finalize(&gw_sk).unwrap();
+
+        let bdir = root.join(format!("backend-{tag}"));
+        let b = LocalWormBackend::new(bdir).unwrap();
+        b.register_lease(&lease, now).unwrap();
+        let tree = MerkleTree::from_receipt_hashes(
+            &receipts.iter().map(|r| r.receipt_hash.clone()).collect::<Vec<_>>(),
+        );
+        b.anchor_epoch(AnchorEpochRequest {
+            lease_id: lease.lease_id.clone(),
+            epoch_index: 0,
+            merkle_root: tree.root_hex(),
+            prev_root: GENESIS_HASH.into(),
+            receipt_count: receipts.len() as u64,
+            heartbeat_seq: hb.seq,
+            timestamp_ms: now_ms(),
+            consistency_proof: None,
+        })
+        .unwrap();
+
+        verify_run(VerifyParams {
+            lease: &lease,
+            trusted_issuer_pubkeys: &[issuer_pk.clone()],
+            gateway_pubkey: &gw_pk,
+            trusted_log_pubkeys: &[],
+            receipts: &receipts,
+            heartbeats: &[hb],
+            backend: &b,
+            keystore: Some(&ks),
+            erasure_records: &[],
+            require_close_receipt: true,
+            evaluation_time_ms: Some(now_ms()),
+        })
+    };
+
+    // Baseline: untampered ledger MUST PASS
+    let rep_ok = resign_and_verify(base_receipts.clone(), "clean");
+    assert_eq!(rep_ok.verdict, Verdict::Pass, "clean ledger failed: {:?}", rep_ok.details);
+
+    // Case (a): 1-byte flip in ApprovalToken Ed25519 signature -> MUST FAIL (Tampered)
+    let mut r_bad_sig = base_receipts.clone();
+    {
+        let tm = r_bad_sig[1].taint.as_mut().unwrap();
+        let tok = tm.approval_token.as_mut().unwrap();
+        let mut sig_bytes = hex::decode(&tok.signature).unwrap();
+        sig_bytes[0] ^= 0x01;
+        tok.signature = hex::encode(sig_bytes);
+    }
+    let rep_bad_sig = resign_and_verify(r_bad_sig, "bad-sig");
+    assert_eq!(rep_bad_sig.verdict, Verdict::Tampered);
+    assert!(
+        rep_bad_sig.details.iter().any(|d| d.contains("ApprovalToken cryptographic verification failed")),
+        "unexpected details: {:?}",
+        rep_bad_sig.details
+    );
+
+    // Case (b): Tamper taint_root_hash in receipt 0 -> MUST FAIL (Tampered)
+    let mut r_bad_taint = base_receipts.clone();
+    {
+        let tm = r_bad_taint[0].taint.as_mut().unwrap();
+        tm.taint_root_hash = "deadbeef".repeat(8);
+    }
+    let rep_bad_taint = resign_and_verify(r_bad_taint, "bad-taint");
+    assert_eq!(rep_bad_taint.verdict, Verdict::Tampered);
+    assert!(
+        rep_bad_taint.details.iter().any(|d| d.contains("taint_root_hash mismatch")),
+        "unexpected details: {:?}",
+        rep_bad_taint.details
+    );
+
+    // Case (c): Duplicate ApprovalToken nonce across two receipts -> MUST FAIL (Tampered)
+    let mut r_dup_nonce = base_receipts.clone();
+    {
+        // Sign a validly-signed ApprovalToken for receipt 2 that reuses receipt 1's nonce ("nonce-v-001")
+        let dup_tok = ApprovalToken {
+            lease_id: lease.lease_id.clone(),
+            tool: "write_file".into(),
+            path: "output/b.txt".into(),
+            content_sha256: sha256_hex(c2.as_bytes()),
+            taint_root_hash: taint_root.clone(),
+            nonce: "nonce-v-001".into(),
+            expires_at_ms: now + 60_000,
+            approver_pubkey: String::new(),
+            signature: String::new(),
+        }
+        .sign(&approver_sk)
+        .unwrap();
+        let tm = r_dup_nonce[2].taint.as_mut().unwrap();
+        tm.approval_token_hash = Some(dup_tok.token_hash().unwrap());
+        tm.approval_nonce = Some(dup_tok.nonce.clone());
+        tm.approval_token = Some(dup_tok);
+    }
+    let rep_dup_nonce = resign_and_verify(r_dup_nonce, "dup-nonce");
+    assert_eq!(rep_dup_nonce.verdict, Verdict::Tampered);
+    assert!(
+        rep_dup_nonce.details.iter().any(|d| d.contains("replayed ApprovalToken nonce")),
+        "unexpected details: {:?}",
+        rep_dup_nonce.details
+    );
+}

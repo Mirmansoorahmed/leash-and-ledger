@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::crypto::EncryptedPayload;
 use crate::lease::{
-    canonical_json, sha256_hex, sign_with_domain, verify_with_domain, DOMAIN_HEARTBEAT,
-    DOMAIN_RECEIPT,
+    canonical_json, sha256_hex, sign_with_domain, verify_with_domain, ApprovalToken,
+    DOMAIN_HEARTBEAT, DOMAIN_RECEIPT,
 };
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -49,6 +49,12 @@ pub enum EventKind {
     },
 }
 
+/// Deterministic rolling taint root update shared by Witness Gateway and Independent Verifier.
+pub fn fold_taint_root(prev_root: &str, norm_path: &str, source_sha256: &str) -> String {
+    let chain_input = format!("{prev_root}\0{norm_path}\0{source_sha256}");
+    sha256_hex(chain_input.as_bytes())
+}
+
 /// Information-flow taint & human-approval audit metadata recorded inside signed receipts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaintMetadata {
@@ -62,6 +68,8 @@ pub struct TaintMetadata {
     pub approval_token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<ApprovalToken>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

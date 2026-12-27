@@ -5,15 +5,17 @@
 //! - Checks 1-indexed heartbeats, start/inter/tail liveness boundaries, and last_hb.seq >= last_epoch.heartbeat_seq (H-03)
 //! - Enforces mandatory expected AAD on AEAD decryption and requires signed ErasureRecord for any missing key (H-04)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::backends::AnchorBackend;
 use crate::crypto::{decrypt_payload, ErasureRecord, KeyStore};
-use crate::lease::TaskLease;
+use crate::lease::{canonical_json, normalize_scope_path, sha256_hex, TaskLease};
 use crate::ledger::{
-    verify_consistency_proof, Decision, EventKind, Heartbeat, MerkleTree, Receipt, GENESIS_HASH,
+    fold_taint_root, verify_consistency_proof, Decision, EventKind, Heartbeat, MerkleTree,
+    Receipt, GENESIS_HASH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,10 +104,15 @@ pub fn verify_run(p: VerifyParams<'_>) -> VerificationReport {
         return make(Verdict::Tampered, 0, 0, 0, 0, details);
     }
 
-    // 3. Verify receipt chain, signatures, and policy compliance (H-09)
+    // 3. Verify receipt chain, signatures, policy compliance (H-09), rolling taint root,
+    //    and full Ed25519 ApprovalToken cryptographic verification + single-use nonce uniqueness.
     let mut prev_hash = GENESIS_HASH.to_string();
     let mut allowed_calls: u64 = 0;
     let mut has_lifecycle_close = false;
+    let mut expected_tainted = false;
+    let mut expected_taint_root = GENESIS_HASH.to_string();
+    let mut seen_approval_nonces: HashSet<String> = HashSet::new();
+
     for (idx, r) in p.receipts.iter().enumerate() {
         if r.lease_id != lease_id {
             details.push(format!("receipt {idx} lease_id mismatch"));
@@ -123,28 +130,238 @@ pub fn verify_run(p: VerifyParams<'_>) -> VerificationReport {
             details.push(format!("receipt {idx} signature/hash invalid: {e}"));
             return make(Verdict::Tampered, idx, 0, 0, 0, details);
         }
-        // H-09: Enforce policy & timestamp bounds on ALLOW ToolCalls
+
+        // Best-effort payload decryption for cryptographic taint & approval binding checks
+        // (Step 6 independently enforces mandatory AEAD/AAD & ErasureRecord checks).
+        let decrypted_payload: Option<Value> = p
+            .keystore
+            .and_then(|ks| ks.get_key(&r.encrypted_payload.key_id))
+            .and_then(|key| {
+                let expected_aad = format!("{}:{}", lease_id, r.seq);
+                decrypt_payload(&r.encrypted_payload, key, &expected_aad).ok()
+            })
+            .and_then(|pt| serde_json::from_slice(&pt).ok());
+
+        // H-09: Enforce policy, timestamp bounds, rolling taint root, and ApprovalToken signatures
         match &r.event {
             EventKind::ToolCall {
                 tool_name,
                 decision: Decision::Allow,
                 reason,
             } => {
-                if reason == "ok_approved" {
+                // 3a. Recompute rolling taint_root_hash across allowed read/list/hash receipts
+                if matches!(tool_name.as_str(), "read_file" | "list_dir" | "compute_hash") {
+                    let mut folded_this_receipt = false;
+                    if let Some(ref payload) = decrypted_payload {
+                        let args = payload.get("args").unwrap_or(&Value::Null);
+                        let res = payload.get("result").unwrap_or(&Value::Null);
+                        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+                        let effective_path = if tool_name == "list_dir" && raw_path.is_empty() {
+                            "."
+                        } else {
+                            raw_path
+                        };
+                        if p.lease.is_untrusted_read_path(effective_path).unwrap_or(false) {
+                            let norm_path = normalize_scope_path(effective_path)
+                                .map(|v| v.join("/"))
+                                .unwrap_or_else(|_| effective_path.to_string());
+                            let expected_src_sha = match tool_name.as_str() {
+                                "read_file" => sha256_hex(
+                                    res.get("content")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .as_bytes(),
+                                ),
+                                "list_dir" => {
+                                    let entries_val = res.get("entries").unwrap_or(&Value::Null);
+                                    let canon = canonical_json(entries_val).unwrap_or_default();
+                                    sha256_hex(canon.as_bytes())
+                                }
+                                "compute_hash" => res
+                                    .get("sha256")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string(),
+                                _ => String::new(),
+                            };
+                            expected_taint_root = fold_taint_root(
+                                &expected_taint_root,
+                                &norm_path,
+                                &expected_src_sha,
+                            );
+                            expected_tainted = true;
+                            folded_this_receipt = true;
+
+                            match &r.taint {
+                                Some(tm)
+                                    if tm.session_tainted
+                                        && tm.taint_root_hash == expected_taint_root
+                                        && tm.taint_source_path.as_deref()
+                                            == Some(norm_path.as_str())
+                                        && tm.taint_source_sha256.as_deref()
+                                            == Some(expected_src_sha.as_str()) => {}
+                                _ => {
+                                    details.push(format!(
+                                        "receipt {idx} untrusted {tool_name} taint metadata or rolling taint_root_hash mismatch"
+                                    ));
+                                    return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                                }
+                            }
+                        }
+                    } else if let Some(ref tm) = r.taint {
+                        if let (Some(ref src_path), Some(ref src_sha)) =
+                            (&tm.taint_source_path, &tm.taint_source_sha256)
+                        {
+                            expected_taint_root =
+                                fold_taint_root(&expected_taint_root, src_path, src_sha);
+                            expected_tainted = true;
+                            folded_this_receipt = true;
+                            if !tm.session_tainted || tm.taint_root_hash != expected_taint_root {
+                                details.push(format!(
+                                    "receipt {idx} rolling taint_root_hash mismatch (erased payload)"
+                                ));
+                                return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                            }
+                        }
+                    }
+
+                    if !folded_this_receipt {
+                        match &r.taint {
+                            Some(tm) => {
+                                if tm.session_tainted != expected_tainted
+                                    || tm.taint_root_hash != expected_taint_root
+                                {
+                                    details.push(format!(
+                                        "receipt {idx} taint state/root mismatch: expected ({expected_tainted}, {expected_taint_root})"
+                                    ));
+                                    return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                                }
+                            }
+                            None if expected_tainted => {
+                                details.push(format!(
+                                    "receipt {idx} missing taint metadata while session is tainted"
+                                ));
+                                return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                            }
+                            None => {}
+                        }
+                    }
+                } else {
+                    // For write_file or other allowed tools, verify taint continuity first
                     match &r.taint {
-                        Some(tm)
-                            if tm.session_tainted
-                                && !tm.taint_root_hash.is_empty()
-                                && tm.approval_token_hash.as_deref().is_some_and(|h| !h.is_empty())
-                                && tm.approval_nonce.as_deref().is_some_and(|n| !n.is_empty()) => {}
-                        _ => {
+                        Some(tm) => {
+                            if tm.session_tainted != expected_tainted
+                                || tm.taint_root_hash != expected_taint_root
+                            {
+                                details.push(format!(
+                                    "receipt {idx} taint state/root mismatch: expected ({expected_tainted}, {expected_taint_root})"
+                                ));
+                                return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                            }
+                        }
+                        None if expected_tainted => {
                             details.push(format!(
-                                "receipt {idx} ok_approved missing cryptographic taint/approval metadata"
+                                "receipt {idx} missing taint metadata while session is tainted"
                             ));
                             return make(Verdict::Tampered, idx, 0, 0, 0, details);
                         }
+                        None => {}
                     }
                 }
+
+                // 3b. Cryptographic ApprovalToken verification for tainted guarded writes
+                let write_args = decrypted_payload
+                    .as_ref()
+                    .and_then(|v| v.get("args"));
+                let write_path_opt = write_args
+                    .and_then(|a| a.get("path"))
+                    .and_then(Value::as_str);
+                let is_guarded_write = tool_name == "write_file"
+                    && write_path_opt
+                        .map(|wp| p.lease.is_guarded_write_path(wp).unwrap_or(false))
+                        .unwrap_or(false);
+                let requires_approval =
+                    (expected_tainted && is_guarded_write) || reason == "ok_approved";
+
+                if requires_approval {
+                    let approver_pk = match p.lease.approver_pubkey_hex.as_deref() {
+                        Some(pk) => pk,
+                        None => {
+                            details.push(format!(
+                                "receipt {idx} requires ApprovalToken but lease has no approver_pubkey_hex"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    };
+                    let tm = match &r.taint {
+                        Some(t) if t.session_tainted => t,
+                        _ => {
+                            details.push(format!(
+                                "receipt {idx} tainted/approved write missing tainted TaintMetadata"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    };
+                    let token = match &tm.approval_token {
+                        Some(tok) => tok,
+                        None => {
+                            details.push(format!(
+                                "receipt {idx} missing full ApprovalToken in TaintMetadata"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    };
+                    let expected_tok_hash = match token.token_hash() {
+                        Ok(h) => h,
+                        Err(e) => {
+                            details.push(format!(
+                                "receipt {idx} ApprovalToken canonical hash error: {e}"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    };
+                    if tm.approval_token_hash.as_deref() != Some(expected_tok_hash.as_str()) {
+                        details.push(format!(
+                            "receipt {idx} approval_token_hash does not match embedded ApprovalToken"
+                        ));
+                        return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                    }
+                    if tm.approval_nonce.as_deref() != Some(token.nonce.as_str()) {
+                        details.push(format!(
+                            "receipt {idx} approval_nonce does not match embedded ApprovalToken"
+                        ));
+                        return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                    }
+                    if !seen_approval_nonces.insert(token.nonce.clone()) {
+                        details.push(format!(
+                            "receipt {idx} replayed ApprovalToken nonce '{}'",
+                            token.nonce
+                        ));
+                        return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                    }
+                    let (exp_path, exp_content_sha) = if let Some(args) = write_args {
+                        let p_str = args.get("path").and_then(Value::as_str).unwrap_or("");
+                        let c_str = args.get("content").and_then(Value::as_str).unwrap_or("");
+                        (p_str.to_string(), sha256_hex(c_str.as_bytes()))
+                    } else {
+                        (token.path.clone(), token.content_sha256.clone())
+                    };
+                    if let Err(e) = token.verify(
+                        approver_pk,
+                        &lease_id,
+                        tool_name,
+                        &exp_path,
+                        &exp_content_sha,
+                        &expected_taint_root,
+                        r.timestamp_ms,
+                    ) {
+                        details.push(format!(
+                            "receipt {idx} ApprovalToken cryptographic verification failed: {e}"
+                        ));
+                        return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                    }
+                }
+
                 if !p.lease.is_tool_allowed(tool_name) {
                     details.push(format!(
                         "receipt {idx} ALLOW for disallowed tool '{tool_name}' (H-09)"
@@ -169,7 +386,27 @@ pub fn verify_run(p: VerifyParams<'_>) -> VerificationReport {
             EventKind::ToolCall {
                 decision: Decision::Deny,
                 ..
-            } => {}
+            } => {
+                match &r.taint {
+                    Some(tm) => {
+                        if tm.session_tainted != expected_tainted
+                            || tm.taint_root_hash != expected_taint_root
+                        {
+                            details.push(format!(
+                                "receipt {idx} DENY taint state/root mismatch: expected ({expected_tainted}, {expected_taint_root})"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    }
+                    None if expected_tainted => {
+                        details.push(format!(
+                            "receipt {idx} DENY missing taint metadata while session is tainted"
+                        ));
+                        return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                    }
+                    None => {}
+                }
+            }
             EventKind::LifecycleClose { .. } => {
                 if idx + 1 != p.receipts.len() {
                     details.push("LifecycleClose receipt is not the final receipt".into());
