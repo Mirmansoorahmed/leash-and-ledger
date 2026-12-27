@@ -7,6 +7,7 @@
 //! - Atomic receipt persistence + fsync before side effects (H-08)
 //! - Separate allowed_calls and denied_calls DoS caps (L-02)
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -26,8 +27,9 @@ use thiserror::Error;
 
 use crate::backends::AnchorBackend;
 use crate::crypto::{encrypt_payload, KeyStore};
-use crate::lease::{canonical_json, normalize_scope_path, now_ms, sha256_hex, TaskLease};
-use crate::ledger::{Decision, EventKind, Heartbeat, Receipt, GENESIS_HASH};
+use crate::lease::{canonical_json, normalize_scope_path, now_ms, sha256_hex, ApprovalToken, TaskLease};
+use crate::ledger::{Decision, EventKind, Heartbeat, Receipt, TaintMetadata, GENESIS_HASH};
+use crate::sandbox::{KillSwitchReport, ProcessKillHandle};
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -351,6 +353,11 @@ struct GatewayInner {
     denied_calls: u64,
     prev_hash: String,
     closed: bool,
+    // Information-Flow Session Taint Gate state
+    tainted: bool,
+    taint_root_hash: String,
+    taint_sources: Vec<(String, String)>,
+    used_approval_nonces: HashSet<String>,
 }
 
 pub struct WitnessGateway {
@@ -362,6 +369,7 @@ pub struct WitnessGateway {
     server_thread: Mutex<Option<JoinHandle<()>>>,
     hb_stop: Arc<(Mutex<bool>, Condvar)>,
     hb_thread: Mutex<Option<JoinHandle<()>>>,
+    sandboxes: Arc<Mutex<Vec<Arc<ProcessKillHandle>>>>,
 }
 
 impl WitnessGateway {
@@ -412,6 +420,10 @@ impl WitnessGateway {
             denied_calls: 0,
             prev_hash: GENESIS_HASH.to_string(),
             closed: false,
+            tainted: false,
+            taint_root_hash: GENESIS_HASH.to_string(),
+            taint_sources: Vec::new(),
+            used_approval_nonces: HashSet::new(),
         };
 
         Ok(Self {
@@ -423,6 +435,7 @@ impl WitnessGateway {
             server_thread: Mutex::new(None),
             hb_stop: Arc::new((Mutex::new(false), Condvar::new())),
             hb_thread: Mutex::new(None),
+            sandboxes: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -433,6 +446,23 @@ impl WitnessGateway {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Return current (is_tainted, taint_root_hash) for approvers / audit inspection.
+    pub fn taint_state(&self) -> (bool, String) {
+        let g = self.inner.lock().unwrap();
+        (g.tainted, g.taint_root_hash.clone())
+    }
+
+    /// Register a live sandbox process-tree handle so revocation or liveness expiry
+    /// atomically kills the agent and every spawned child process.
+    pub fn register_sandbox_kill_handle(&self, handle: Arc<ProcessKillHandle>) {
+        self.sandboxes.lock().unwrap().push(handle);
+    }
+
+    /// Immediately fire the atomic process-tree kill-switch across all registered sandboxes.
+    pub fn trigger_kill_switch(&self) -> Vec<KillSwitchReport> {
+        kill_all_sandboxes(&self.sandboxes)
     }
 
     /// Start Unix Domain Socket server with 0o600 permissions and instant wake-pipe poll loop (B-02).
@@ -462,6 +492,7 @@ impl WitnessGateway {
         let inner = Arc::clone(&self.inner);
         let backend = Arc::clone(&self.backend);
         let running = Arc::clone(&self.running);
+        let sandboxes = Arc::clone(&self.sandboxes);
 
         let handle = thread::spawn(move || {
             let listener_fd = listener.as_raw_fd();
@@ -490,7 +521,7 @@ impl WitnessGateway {
                     loop {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                handle_uds_connection(stream, &inner, &backend);
+                                handle_uds_connection(stream, &inner, &backend, &sandboxes);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                             Err(_) => break,
@@ -518,11 +549,12 @@ impl WitnessGateway {
         }
         let interval_ms = {
             let g = self.inner.lock().unwrap();
-            (g.lease.heartbeat_interval_ms / 2).max(100)
+            (g.lease.heartbeat_interval_ms / 2).clamp(15, 5_000)
         };
         let inner = Arc::clone(&self.inner);
         let backend = Arc::clone(&self.backend);
         let hb_stop = Arc::clone(&self.hb_stop);
+        let sandboxes = Arc::clone(&self.sandboxes);
 
         let handle = thread::spawn(move || {
             let wait_dur = Duration::from_millis(interval_ms);
@@ -547,10 +579,13 @@ impl WitnessGateway {
                     g.lease.lease_id.clone()
                 };
 
-                // Stop immediately if lease is revoked, closed, or expired on backend
+                // Stop immediately AND fire atomic process-tree kill-switch if lease is revoked/expired
                 match backend.is_active(&lease_id, now_ms()) {
                     Ok(true) => {}
-                    _ => break,
+                    _ => {
+                        let _ = kill_all_sandboxes(&sandboxes);
+                        break;
+                    }
                 }
 
                 // Emit signed heartbeat under lock, then release lock before backend RPC
@@ -614,6 +649,7 @@ impl WitnessGateway {
     /// Instant clean shutdown via wake pipe (no sleep/timeout artifact, closes B-02).
     pub fn stop(&self) {
         self.stop_heartbeat_loop();
+        let _ = kill_all_sandboxes(&self.sandboxes);
         if !self.running.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -672,12 +708,13 @@ impl WitnessGateway {
             EventKind::LifecycleClose { final_seq },
             &json!({}),
             &summary,
+            None,
         )?;
         Ok(receipt)
     }
 
     pub fn handle_request(&self, req: ToolRequest) -> Result<ToolResponse, GatewayError> {
-        handle_request_impl(req, &self.inner, &self.backend)
+        handle_request_impl(req, &self.inner, &self.backend, &self.sandboxes)
     }
 }
 
@@ -687,10 +724,27 @@ impl Drop for WitnessGateway {
     }
 }
 
+fn kill_all_sandboxes(
+    sandboxes: &Arc<Mutex<Vec<Arc<ProcessKillHandle>>>>,
+) -> Vec<KillSwitchReport> {
+    let handles: Vec<Arc<ProcessKillHandle>> = {
+        let guard = sandboxes.lock().unwrap();
+        guard.clone()
+    };
+    let mut reports = Vec::with_capacity(handles.len());
+    for h in handles {
+        if !h.is_killed() {
+            reports.push(h.kill_now());
+        }
+    }
+    reports
+}
+
 fn handle_uds_connection(
     mut stream: UnixStream,
     inner: &Arc<Mutex<GatewayInner>>,
     backend: &Arc<dyn AnchorBackend>,
+    sandboxes: &Arc<Mutex<Vec<Arc<ProcessKillHandle>>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -718,7 +772,7 @@ fn handle_uds_connection(
         }
     };
 
-    let resp = match handle_request_impl(req, inner, backend) {
+    let resp = match handle_request_impl(req, inner, backend, sandboxes) {
         Ok(r) => serde_json::to_string(&r).unwrap_or_default(),
         Err(e) => json!({"decision": "DENY", "reason": format!("gateway_error: {e}"), "result": null}).to_string(),
     };
@@ -732,6 +786,7 @@ fn persist_receipt_locked(
     event: EventKind,
     args: &Value,
     result: &Value,
+    taint: Option<TaintMetadata>,
 ) -> Result<Receipt, GatewayError> {
     let seq = g.seq;
     let ts = now_ms();
@@ -760,6 +815,7 @@ fn persist_receipt_locked(
         args_hash,
         result_hash,
         encrypted_payload: enc,
+        taint,
         receipt_hash: String::new(),
         gateway_pubkey: String::new(),
         signature: String::new(),
@@ -781,10 +837,29 @@ fn persist_receipt_locked(
     Ok(receipt)
 }
 
+fn current_taint_meta(g: &GatewayInner) -> Option<TaintMetadata> {
+    if g.tainted
+        || !g.lease.untrusted_read_paths.is_empty()
+        || !g.lease.guarded_write_paths.is_empty()
+    {
+        Some(TaintMetadata {
+            session_tainted: g.tainted,
+            taint_root_hash: g.taint_root_hash.clone(),
+            taint_source_path: None,
+            taint_source_sha256: None,
+            approval_token_hash: None,
+            approval_nonce: None,
+        })
+    } else {
+        None
+    }
+}
+
 fn handle_request_impl(
     req: ToolRequest,
     inner: &Arc<Mutex<GatewayInner>>,
     backend: &Arc<dyn AnchorBackend>,
+    sandboxes: &Arc<Mutex<Vec<Arc<ProcessKillHandle>>>>,
 ) -> Result<ToolResponse, GatewayError> {
     let mut g = inner.lock().unwrap();
     let ts = now_ms();
@@ -792,6 +867,7 @@ fn handle_request_impl(
     // Helper to record a DENY ToolCall (increments denied_calls, NOT allowed_calls, L-02)
     let deny = |g: &mut GatewayInner, reason: &str| -> Result<ToolResponse, GatewayError> {
         g.denied_calls += 1;
+        let taint = current_taint_meta(g);
         let receipt = persist_receipt_locked(
             g,
             EventKind::ToolCall {
@@ -801,6 +877,7 @@ fn handle_request_impl(
             },
             &req.args,
             &Value::Null,
+            taint,
         )?;
         Ok(ToolResponse {
             decision: Decision::Deny,
@@ -818,12 +895,16 @@ fn handle_request_impl(
         return Err(GatewayError::Lease("max_denied_calls_exceeded".into()));
     }
     if ts < g.lease.issued_at_ms || ts > g.lease.expires_at_ms {
+        let _ = kill_all_sandboxes(sandboxes);
         return deny(&mut g, "lease_expired");
     }
-    // M-05: Fail-closed on backend RPC error AND emit signed DENY receipt!
+    // M-05: Fail-closed on backend RPC error AND emit signed DENY receipt + trigger kill-switch!
     match backend.is_active(&g.lease.lease_id, ts) {
         Ok(true) => {}
-        Ok(false) => return deny(&mut g, "lease_inactive_or_revoked"),
+        Ok(false) => {
+            let _ = kill_all_sandboxes(sandboxes);
+            return deny(&mut g, "lease_inactive_or_revoked");
+        }
         Err(_) => return deny(&mut g, "backend_unreachable"),
     }
     if !g.lease.is_tool_allowed(&req.tool) {
@@ -868,6 +949,32 @@ fn handle_request_impl(
             if file.read_to_string(&mut content).is_err() {
                 return deny(&mut g, "read_failed");
             }
+
+            // Information-Flow Session Taint Gate: reading from untrusted_read_paths taints session
+            let mut taint_meta = current_taint_meta(&g);
+            if g.lease.is_untrusted_read_path(rel_path).unwrap_or(false) {
+                let content_sha256 = sha256_hex(content.as_bytes());
+                let norm_path = normalize_scope_path(rel_path)
+                    .map(|v| v.join("/"))
+                    .unwrap_or_else(|_| rel_path.to_string());
+                let chain_input = format!(
+                    "{}\0{}\0{}",
+                    g.taint_root_hash, norm_path, content_sha256
+                );
+                g.taint_root_hash = sha256_hex(chain_input.as_bytes());
+                g.tainted = true;
+                g.taint_sources
+                    .push((norm_path.clone(), content_sha256.clone()));
+                taint_meta = Some(TaintMetadata {
+                    session_tainted: true,
+                    taint_root_hash: g.taint_root_hash.clone(),
+                    taint_source_path: Some(norm_path),
+                    taint_source_sha256: Some(content_sha256),
+                    approval_token_hash: None,
+                    approval_nonce: None,
+                });
+            }
+
             let result = json!({"content": content});
             g.allowed_calls += 1;
             let receipt = persist_receipt_locked(
@@ -879,6 +986,7 @@ fn handle_request_impl(
                 },
                 &req.args,
                 &result,
+                taint_meta,
             )?;
             Ok(ToolResponse {
                 decision: Decision::Allow,
@@ -893,6 +1001,58 @@ fn handle_request_impl(
                 Some(c) if (c.len() as u64) <= MAX_FILE_BYTES => c,
                 _ => return deny(&mut g, "invalid_or_oversized_content"),
             };
+
+            // Information-Flow Session Taint Gate: tainted writes to guarded_write_paths
+            // REQUIRE a valid, single-use Ed25519 Human ApprovalToken bound to exact content & taint root.
+            let mut write_reason = "ok".to_string();
+            let mut taint_meta = current_taint_meta(&g);
+            if g.tainted && g.lease.is_guarded_write_path(rel_path).unwrap_or(false) {
+                let raw_tok = match req.args.get("approval_token") {
+                    Some(v) if !v.is_null() => v,
+                    _ => return deny(&mut g, "taint_approval_required"),
+                };
+                let approver_pk = match g.lease.approver_pubkey_hex.as_deref() {
+                    Some(pk) => pk.to_string(),
+                    None => return deny(&mut g, "invalid_or_replayed_approval"),
+                };
+                let token: ApprovalToken = match serde_json::from_value(raw_tok.clone()) {
+                    Ok(t) => t,
+                    Err(_) => return deny(&mut g, "invalid_or_replayed_approval"),
+                };
+                if g.used_approval_nonces.contains(&token.nonce) {
+                    return deny(&mut g, "invalid_or_replayed_approval");
+                }
+                let content_sha256 = sha256_hex(content.as_bytes());
+                if token
+                    .verify(
+                        &approver_pk,
+                        &g.lease.lease_id,
+                        "write_file",
+                        rel_path,
+                        &content_sha256,
+                        &g.taint_root_hash,
+                        ts,
+                    )
+                    .is_err()
+                {
+                    return deny(&mut g, "invalid_or_replayed_approval");
+                }
+                let token_hash = match token.token_hash() {
+                    Ok(h) => h,
+                    Err(_) => return deny(&mut g, "invalid_or_replayed_approval"),
+                };
+                g.used_approval_nonces.insert(token.nonce.clone());
+                write_reason = "ok_approved".to_string();
+                taint_meta = Some(TaintMetadata {
+                    session_tainted: true,
+                    taint_root_hash: g.taint_root_hash.clone(),
+                    taint_source_path: None,
+                    taint_source_sha256: None,
+                    approval_token_hash: Some(token_hash),
+                    approval_nonce: Some(token.nonce),
+                });
+            }
+
             // Open with RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS first to verify containment,
             // persist & fsync receipt BEFORE committing side-effect bytes (H-08)!
             let mut file = match open_beneath_no_symlinks(ws_fd, rel_path, true) {
@@ -906,16 +1066,17 @@ fn handle_request_impl(
                 EventKind::ToolCall {
                     tool_name: req.tool.clone(),
                     decision: Decision::Allow,
-                    reason: "ok".into(),
+                    reason: write_reason.clone(),
                 },
                 &req.args,
                 &result,
+                taint_meta,
             )?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             Ok(ToolResponse {
                 decision: Decision::Allow,
-                reason: "ok".into(),
+                reason: write_reason,
                 seq: receipt.seq,
                 receipt_hash: receipt.receipt_hash,
                 result,
@@ -927,6 +1088,7 @@ fn handle_request_impl(
                 Ok(e) => e,
                 Err(_) => return deny(&mut g, "containment_blocked"),
             };
+            let taint_meta = current_taint_meta(&g);
             let result = json!({"entries": entries});
             g.allowed_calls += 1;
             let receipt = persist_receipt_locked(
@@ -938,6 +1100,7 @@ fn handle_request_impl(
                 },
                 &req.args,
                 &result,
+                taint_meta,
             )?;
             Ok(ToolResponse {
                 decision: Decision::Allow,
@@ -956,6 +1119,7 @@ fn handle_request_impl(
             if file.read_to_end(&mut bytes).is_err() {
                 return deny(&mut g, "read_failed");
             }
+            let taint_meta = current_taint_meta(&g);
             let digest = sha256_hex(&bytes);
             let result = json!({"sha256": digest});
             g.allowed_calls += 1;
@@ -968,6 +1132,7 @@ fn handle_request_impl(
                 },
                 &req.args,
                 &result,
+                taint_meta,
             )?;
             Ok(ToolResponse {
                 decision: Decision::Allow,

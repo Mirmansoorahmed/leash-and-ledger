@@ -49,6 +49,21 @@ pub enum EventKind {
     },
 }
 
+/// Information-flow taint & human-approval audit metadata recorded inside signed receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintMetadata {
+    pub session_tainted: bool,
+    pub taint_root_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint_source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_nonce: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub seq: u64,
@@ -59,6 +74,8 @@ pub struct Receipt {
     pub args_hash: String,
     pub result_hash: String,
     pub encrypted_payload: EncryptedPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taint: Option<TaintMetadata>,
     pub receipt_hash: String,
     pub gateway_pubkey: String,
     pub signature: String,

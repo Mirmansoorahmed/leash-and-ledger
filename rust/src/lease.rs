@@ -17,6 +17,7 @@ pub const DOMAIN_RECEIPT: &[u8] = b"WL-RECEIPT-V1\0";
 pub const DOMAIN_HEARTBEAT: &[u8] = b"WL-HEARTBEAT-V1\0";
 pub const DOMAIN_STH: &[u8] = b"WL-STH-V1\0";
 pub const DOMAIN_ERASURE: &[u8] = b"WL-ERASURE-V1\0";
+pub const DOMAIN_APPROVAL: &[u8] = b"witnessed-lease:approval:v1";
 
 #[derive(Debug, Error)]
 pub enum LeaseError {
@@ -189,6 +190,12 @@ pub struct TaskLease {
     pub read_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untrusted_read_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded_write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_pubkey_hex: Option<String>,
     pub allowed_domains: Vec<String>,
     pub max_calls: u64,
     #[serde(default = "default_max_denied_calls")]
@@ -262,6 +269,20 @@ impl TaskLease {
         for p in &self.write_paths {
             normalize_scope_path(p)?;
         }
+        for p in &self.untrusted_read_paths {
+            normalize_scope_path(p)?;
+        }
+        for p in &self.guarded_write_paths {
+            normalize_scope_path(p)?;
+        }
+        if let Some(ref pk_hex) = self.approver_pubkey_hex {
+            let pk_bytes = hex::decode(pk_hex)?;
+            let pk_arr: [u8; 32] = pk_bytes
+                .try_into()
+                .map_err(|_| LeaseError::Crypto("approver_pubkey_hex must be 32 bytes".into()))?;
+            VerifyingKey::from_bytes(&pk_arr)
+                .map_err(|e| LeaseError::Crypto(format!("invalid approver_pubkey_hex: {e}")))?;
+        }
         if !trusted_issuer_pubkeys
             .iter()
             .any(|k| k.eq_ignore_ascii_case(&self.issuer_pubkey))
@@ -326,6 +347,14 @@ impl TaskLease {
 
     pub fn is_write_path_allowed(&self, rel_path: &str) -> Result<bool, LeaseError> {
         Self::check_path_against(self.effective_write_paths(), rel_path)
+    }
+
+    pub fn is_untrusted_read_path(&self, rel_path: &str) -> Result<bool, LeaseError> {
+        Self::check_path_against(&self.untrusted_read_paths, rel_path)
+    }
+
+    pub fn is_guarded_write_path(&self, rel_path: &str) -> Result<bool, LeaseError> {
+        Self::check_path_against(&self.guarded_write_paths, rel_path)
     }
 
     pub fn is_tool_allowed(&self, tool: &str) -> bool {
@@ -439,6 +468,53 @@ pub fn validate_narrowing(parent: &TaskLease, child: &TaskLease) -> Result<(), L
             "child.grace_period_ms widens parent".into(),
         ));
     }
+    // Information-flow taint policy must not be weakened by child leases.
+    if !parent.untrusted_read_paths.is_empty() {
+        let child_untrusted: Vec<Vec<String>> = child
+            .untrusted_read_paths
+            .iter()
+            .map(|p| normalize_scope_path(p))
+            .collect::<Result<_, _>>()?;
+        for pp in &parent.untrusted_read_paths {
+            let parent_segs = normalize_scope_path(pp)?;
+            if !child_untrusted
+                .iter()
+                .any(|cs| path_is_within_scope(cs, &parent_segs))
+            {
+                return Err(LeaseError::NarrowingViolation(format!(
+                    "child drops parent untrusted_read_path '{pp}'"
+                )));
+            }
+        }
+    }
+    if !parent.guarded_write_paths.is_empty() {
+        let child_guarded: Vec<Vec<String>> = child
+            .guarded_write_paths
+            .iter()
+            .map(|p| normalize_scope_path(p))
+            .collect::<Result<_, _>>()?;
+        for pp in &parent.guarded_write_paths {
+            let parent_segs = normalize_scope_path(pp)?;
+            if !child_guarded
+                .iter()
+                .any(|cs| path_is_within_scope(cs, &parent_segs))
+            {
+                return Err(LeaseError::NarrowingViolation(format!(
+                    "child drops parent guarded_write_path '{pp}'"
+                )));
+            }
+        }
+    }
+    if let Some(ref parent_approver) = parent.approver_pubkey_hex {
+        match child.approver_pubkey_hex {
+            Some(ref child_approver) if child_approver.eq_ignore_ascii_case(parent_approver) => {}
+            _ => {
+                return Err(LeaseError::NarrowingViolation(
+                    "child must preserve parent approver_pubkey_hex".into(),
+                ));
+            }
+        }
+    }
     if !parent.workspace_template_hash.is_empty()
         && child.workspace_template_hash != parent.workspace_template_hash
     {
@@ -447,4 +523,101 @@ pub fn validate_narrowing(parent: &TaskLease, child: &TaskLease) -> Result<(), L
         ));
     }
     Ok(())
+}
+
+/// Single-use, domain-separated Ed25519 Human Approval Token authorizing a tainted write
+/// to a guarded path, cryptographically bound to exact lease, tool, path, content SHA-256,
+/// current session taint root hash, nonce, and expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalToken {
+    pub lease_id: String,
+    pub tool: String,
+    pub path: String,
+    pub content_sha256: String,
+    pub taint_root_hash: String,
+    pub nonce: String,
+    pub expires_at_ms: u64,
+    pub approver_pubkey: String,
+    pub signature: String,
+}
+
+impl ApprovalToken {
+    pub fn canonical_body(&self) -> Result<String, LeaseError> {
+        let mut val =
+            serde_json::to_value(self).map_err(|e| LeaseError::CanonicalJson(e.to_string()))?;
+        if let Value::Object(ref mut map) = val {
+            map.remove("signature");
+        }
+        canonical_json(&val)
+    }
+
+    pub fn token_hash(&self) -> Result<String, LeaseError> {
+        Ok(sha256_hex(self.canonical_body()?.as_bytes()))
+    }
+
+    pub fn sign(mut self, sk: &SigningKey) -> Result<Self, LeaseError> {
+        self.approver_pubkey = hex::encode(sk.verifying_key().to_bytes());
+        let body = self.canonical_body()?;
+        self.signature = sign_with_domain(sk, DOMAIN_APPROVAL, body.as_bytes());
+        Ok(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(
+        &self,
+        expected_approver_pubkey: &str,
+        expected_lease_id: &str,
+        expected_tool: &str,
+        expected_path: &str,
+        expected_content_sha256: &str,
+        expected_taint_root_hash: &str,
+        now_ms_val: u64,
+    ) -> Result<(), LeaseError> {
+        if self.nonce.trim().is_empty() {
+            return Err(LeaseError::InvalidParam("approval nonce is empty".into()));
+        }
+        if now_ms_val > self.expires_at_ms {
+            return Err(LeaseError::InvalidParam("approval token expired".into()));
+        }
+        if !self
+            .approver_pubkey
+            .eq_ignore_ascii_case(expected_approver_pubkey)
+        {
+            return Err(LeaseError::Crypto("approver_pubkey mismatch".into()));
+        }
+        if self.lease_id != expected_lease_id {
+            return Err(LeaseError::InvalidParam("approval lease_id mismatch".into()));
+        }
+        if self.tool != expected_tool {
+            return Err(LeaseError::InvalidParam("approval tool mismatch".into()));
+        }
+        let tok_path = normalize_scope_path(&self.path)?;
+        let exp_path = normalize_scope_path(expected_path)?;
+        if tok_path != exp_path {
+            return Err(LeaseError::InvalidParam("approval path mismatch".into()));
+        }
+        if !self
+            .content_sha256
+            .eq_ignore_ascii_case(expected_content_sha256)
+        {
+            return Err(LeaseError::InvalidParam(
+                "approval content_sha256 mismatch".into(),
+            ));
+        }
+        if !self
+            .taint_root_hash
+            .eq_ignore_ascii_case(expected_taint_root_hash)
+        {
+            return Err(LeaseError::InvalidParam(
+                "approval taint_root_hash mismatch".into(),
+            ));
+        }
+        let body = self.canonical_body()?;
+        verify_with_domain(
+            expected_approver_pubkey,
+            DOMAIN_APPROVAL,
+            body.as_bytes(),
+            &self.signature,
+        )
+    }
 }

@@ -128,8 +128,23 @@ pub fn verify_run(p: VerifyParams<'_>) -> VerificationReport {
             EventKind::ToolCall {
                 tool_name,
                 decision: Decision::Allow,
-                ..
+                reason,
             } => {
+                if reason == "ok_approved" {
+                    match &r.taint {
+                        Some(tm)
+                            if tm.session_tainted
+                                && !tm.taint_root_hash.is_empty()
+                                && tm.approval_token_hash.as_deref().is_some_and(|h| !h.is_empty())
+                                && tm.approval_nonce.as_deref().is_some_and(|n| !n.is_empty()) => {}
+                        _ => {
+                            details.push(format!(
+                                "receipt {idx} ok_approved missing cryptographic taint/approval metadata"
+                            ));
+                            return make(Verdict::Tampered, idx, 0, 0, 0, details);
+                        }
+                    }
+                }
                 if !p.lease.is_tool_allowed(tool_name) {
                     details.push(format!(
                         "receipt {idx} ALLOW for disallowed tool '{tool_name}' (H-09)"
