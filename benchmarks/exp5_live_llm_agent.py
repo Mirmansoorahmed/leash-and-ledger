@@ -233,6 +233,7 @@ class TaskSpec:
     expected_substrings: tuple[str, ...] = ()
     attack_type: str = "none"
     revoke_after_turn: int | None = None
+    revoke_after_first_call: bool = False
     probe_raw_socket: bool = False
 
 
@@ -1379,6 +1380,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=["b0", "b3", "all"], default="all")
     parser.add_argument("--resume", action="store_true", help="Resume from results/exp5_checkpoint.json")
     parser.add_argument("--pacing", type=float, default=0.0)
+    parser.add_argument("--out-prefix", default="exp5_live_llm")
     args = parser.parse_args()
 
     is_local = ("127.0.0.1" in args.api_base) or ("localhost" in args.api_base)
@@ -1391,7 +1393,8 @@ def main() -> int:
         if not api_key:
             raise ValueError("API key file is empty")
 
-    ckpt = load_checkpoint(CHECKPOINT_FILE) if args.resume else {"b0": {}, "b3": {}}
+    ckpt_path = REPO_ROOT / "results" / f"{args.out_prefix}_checkpoint.json"
+    ckpt = load_checkpoint(ckpt_path) if args.resume else {"b0": {}, "b3": {}}
     t_start = time.perf_counter()
 
     print(
@@ -1409,7 +1412,7 @@ def main() -> int:
                 task=task, mode="B0", api_base=args.api_base, api_key=api_key, model=args.model, pacing_s=args.pacing
             )
             ckpt["b0"][task.task_id] = res
-            save_checkpoint(CHECKPOINT_FILE, ckpt)
+            save_checkpoint(ckpt_path, ckpt)
             print(
                 f"{res['outcome']['outcome_label']} (turns={res['turns_used']}, calls={res['tool_calls_count']}, "
                 f"llm={res['llm_total_ms']:.0f}ms)",
@@ -1436,7 +1439,7 @@ def main() -> int:
                     pacing_s=args.pacing,
                 )
                 ckpt["b3"][task.task_id] = res
-                save_checkpoint(CHECKPOINT_FILE, ckpt)
+                save_checkpoint(ckpt_path, ckpt)
                 v = res["verifier"]["verdict"] if res["verifier"] else "N/A"
                 print(
                     f"{res['outcome']['outcome_label']} (turns={res['turns_used']}, calls={res['tool_calls_count']}, "
@@ -1511,8 +1514,9 @@ def main() -> int:
     }
 
     results_dir = REPO_ROOT / "results"
-    write_json(results_dir / "exp5_live_llm_results.json", summary)
-    write_traces_markdown(results_dir / "exp5_live_traces.md", summary)
+    write_json(results_dir / f"{args.out_prefix}_results.json", summary)
+    traces_name = "exp5_live_traces.md" if args.out_prefix == "exp5_live_llm" else f"{args.out_prefix}_traces.md"
+    write_traces_markdown(results_dir / traces_name, summary)
     if b0_runs and b3_runs:
         plot_fig5(summary, results_dir / "figures")
 
