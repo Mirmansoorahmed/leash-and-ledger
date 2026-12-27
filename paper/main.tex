@@ -1,0 +1,394 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds}
+
+\newcommand{\sys}{\textsc{Witnessed Lease}}
+\newcommand{\papername}{\textit{Leash \& Ledger}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\begin{document}
+
+\title{Leash \& Ledger: OS- and Cryptographically Enforced Containment for Autonomous AI Agents}
+
+\author{%
+\IEEEauthorblockN{Mir Mansoor Ahmed}
+\IEEEauthorblockA{Independent Security Researcher\\
+Email: mirmansoor7@gmail.com\\
+Artifact: \url{https://github.com/Mirmansoorahmed/witnessed-lease-agent-audit}}
+}
+
+\maketitle
+
+\begin{abstract}
+Autonomous large language model (LLM) agents increasingly hold filesystem, shell, and network tool privileges in enterprise workflows, yet remain vulnerable to indirect prompt injection, tool-scope drift, post-revocation zombie execution, and audit-log tampering. Prompt-level guardrails and behavioral monitors are inherently probabilistic and fail when an adversary controls untrusted inputs inside the model's context window. We present \papername{}, a first-principles containment and accountability architecture realized by the open-source \sys{} protocol and Rust trusted computing base (TCB). Rather than trusting the model or its prompt, \sys{} treats the autonomous agent as an untrusted user-space process confined by an OS- and cryptographically enforced reference monitor. Every execution epoch is governed by an Ed25519-signed capability lease specifying split read/write scopes, tool allowlists, call budgets, liveness heartbeats, and monotonic sub-lease narrowing. Tool calls traverse a Unix domain socket into a Rust Witness Gateway that enforces \code{openat2(RESOLVE\_BENEATH)} path containment inside a \code{bubblewrap} namespace sandbox hardened with a dependency-free Linux \code{seccomp-bpf} filter (\code{EPERM} on \code{ptrace}, \code{bpf}, \code{unshare}, \code{io\_uring}, and \code{AF\_INET}), an information-flow Session Taint Gate requiring single-use Ed25519 \code{ApprovalToken}s before tainted sessions may write guarded sinks, an atomic process-tree kill-switch (\code{cgroup.kill} and \code{killpg(SIGKILL)}), and an append-only hash-chained ledger with Merkle batch anchoring to an EVM \code{LeaseRegistry} contract (zero PII on-chain, GDPR Art.~17 crypto-erasure via per-event key destruction). Across 78 automated tests (0 warnings), 6 empirical experiments, and 48 live runs spanning two open-weight LLMs (\code{nvidia/nemotron-3.5-lightning} and local \code{qwen2.5:3b}), \sys{} achieves 8/8 attack-matrix mitigation, 100\% out-of-scope containment, 100\% semantic prompt-injection witnessing, 0.0\% benign utility degradation, 0.554\,ms median per-call TCB latency (0.035\%--0.064\% of live LLM turn time), 6\,ms atomic kill-switch teardown across four live descendant processes, and \$0.00023/receipt amortized L2 anchoring cost.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AI Agent Security, Capability Leases, Information-Flow Control, Seccomp-BPF, Tamper-Evident Audit Logs, AI Control
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Autonomous agents powered by large language models (LLMs) are rapidly transitioning from stateless chat interfaces to long-running, tool-using principals that read internal documents, modify source repositories, invoke shell commands, and execute scheduled jobs. This transition collapses a classic operating-systems security boundary: untrusted external data (emails, web pages, compliance memos, issue trackers) now shares a single flat token stream with executable control instructions. As demonstrated by indirect prompt injection~\cite{greshake2023indirect}, an adversary who controls a single document read by an agent can hijack its downstream tool invocations to exfiltrate credentials, tamper with local audit trails, or poison output artifacts.
+
+Current industry defenses predominantly rely on prompt hardening, output classifiers, or LLM-as-a-judge monitors. From a systems-security perspective, placing enforcement inside the same probabilistic substrate as the untrusted computation violates the reference-monitor principle of Saltzer and Schroeder~\cite{saltzer1975protection}: the monitor is neither tamperproof nor non-bypassable. Even when an organization adds application-level logging, an agent with shell or filesystem access can delete or truncate local logs, spawn background processes that outlive a nominal timeout, or exploit symlink time-of-check-to-time-of-use (TOCTOU) races to escape nominal workspace directories.
+
+We argue for a first-principles shift: \emph{stop trying to make prompts trustworthy, and instead confine the autonomous agent as an untrusted user-space process behind a deterministic OS and cryptographic boundary}. We introduce \papername{}, realized by the \sys{} protocol and Rust reference implementation. \sys{} couples two mutually reinforcing primitives:
+\begin{enumerate}
+  \item \textbf{A Cryptographic Leash:} Every agent run requires a short-lived, Ed25519-signed \code{TaskLease} binding split read/write filesystem scopes, tool allowlists, call budgets, liveness heartbeats, and untrusted-input taint rules. All tool calls are mediated out-of-band by a Rust Witness Gateway over a Unix domain socket (UDS) while the agent executes inside an unprivileged \code{bubblewrap} namespace sandbox hardened with a Linux \code{seccomp-bpf} filter and an atomic process-tree kill-switch.
+  \item \textbf{A Tamper-Evident Ledger:} Every allowed and denied tool invocation emits an Ed25519-signed, hash-chained receipt whose payload is encrypted with a per-event AES-256-GCM key (supporting verifiable GDPR Art.~17 crypto-erasure~\cite{gdpr2016}). Receipts are Merkle-batched and anchored externally (local WORM, RFC~6962 transparency log~\cite{laurie2013rfc6962}, or an EVM \code{LeaseRegistry} contract) alongside a dead-man's-switch heartbeat so that log truncation, equivocation, or gateway suppression becomes publicly detectable by an independent Rust Verifier.
+\end{enumerate}
+
+Crucially, we draw an explicit first-principles boundary between deterministic containment and undecidable semantics. By Rice's theorem~\cite{rice1953classes}, no static or runtime filter can decide arbitrary semantic malice for an in-scope action without false positives or false negatives. When an agent reads an untrusted document and writes a poisoned summary to an \emph{in-scope} path, capability scoping alone cannot distinguish benign from poisoned prose. \sys{} closes this gap via an \emph{Information-Flow Session Taint Gate}: reading any path in \code{untrusted\_read\_paths} irreversibly marks the session \code{TAINTED} with a rolling \code{taint\_root\_hash}, deterministically denying writes to \code{guarded\_write\_paths} until a trusted approver supplies a single-use, domain-separated Ed25519 \code{ApprovalToken} bound to the exact payload digest and taint state.
+
+\subsection{Contributions}
+This paper makes five concrete contributions:
+\begin{itemize}
+  \item \textbf{First-Principles Agent Containment Protocol (\sys{}):} We design a unified architecture combining Ed25519 capability leases with monotonic narrowing, split read/write \code{openat2} containment, dependency-free Linux \code{seccomp-bpf} syscall filtering, an information-flow Session Taint Gate with single-use approval tokens, atomic process-tree revocation, and external Merkle-anchored audit receipts.
+  \item \textbf{Hardened Rust TCB \& Smart-Contract Implementation:} We implement the full system in Rust (\code{lease}, \code{gateway}, \code{sandbox}, \code{ledger}, \code{verifier}, \code{watchdog}, \code{backends}) and Solidity (\code{LeaseRegistry.sol}), validated by 78 automated tests (17 Rust, 21 Foundry, 40 Python) with zero compiler warnings.
+  \item \textbf{Comprehensive 6-Experiment Empirical Evaluation:} We evaluate \sys{} across a 32-cell attack matrix (8/8 mitigated), a 48-task utility/ASR benchmark (100\% benign utility, 0\% out-of-scope ASR), microbenchmarks (0.554\,ms p50 B3 per-call latency), a 40-cell 4-way ablation study proving each layer is load-bearing, and a first-principles anchoring trade-off study comparing local WORM, RFC~6962 transparency logs, and EVM L1/L2 anchoring (\$0.00023/receipt on L2).
+  \item \textbf{Multi-Model Live Open-Weight LLM Evaluation:} Across 48 live agent runs and 81 signed receipts on cloud \code{nvidia/nemotron-3.5-lightning} and local \code{qwen2.5:3b}, \sys{} introduces 0.0\% benign utility loss, 100\% out-of-scope containment, 100\% semantic PI witnessing, and only 0.035\%--0.064\% latency overhead relative to LLM turn time.
+  \item \textbf{Live OS Hardening Verification:} We empirically verify live Linux 6.12 \code{seccomp-bpf} \code{EPERM} enforcement, single-use \code{ApprovalToken} taint gating and replay rejection, and 6\,ms atomic kill-switch termination of a live \code{bubblewrap} sandbox with four descendant processes.
+\end{itemize}
+
+\section{Threat Model and Security Goals}
+\label{sec:threat}
+
+\subsection{System Principals and Trusted Computing Base}
+\sys{} separates four principals: (1) the \emph{Lease Issuer} (human operator or enterprise policy service holding an Ed25519 issuer key); (2) the \emph{Untrusted Agent} (an LLM runtime and its tool-calling loop executing inside the sandbox); (3) the \emph{Witness Gateway \& Watchdog} (the out-of-band Rust reference monitor enforcing leases, taint state, receipts, heartbeats, and kill-switch teardown); and (4) the \emph{Independent Verifier} (an offline or third-party auditor checking receipt chains, signatures, heartbeats, and external anchors).
+
+The Trusted Computing Base (TCB) consists of the host Linux kernel (6.12 in our evaluation), the \code{bubblewrap} namespace launcher, the Rust Witness Gateway and Verifier binaries, the Issuer's Ed25519 signing key, and the configured external anchor backend (an RFC~6962 witness quorum or an EVM consensus layer). The LLM weights, inference API, system prompt, retrieved documents, and all code or shell commands executed inside the sandbox are explicitly \emph{untrusted}.
+
+\subsection{Adversary Classes}
+We consider a strong adversary who can compromise the agent's context via indirect prompt injection~\cite{greshake2023indirect}, supply malicious tool arguments, spawn arbitrary sub-processes within the sandbox, and attempt to subvert local audit files or outlive revocation:
+\begin{itemize}
+  \item \textbf{A1 (Out-of-Scope Filesystem \& Network Exfiltration):} The agent attempts path traversal (\code{../}), symlink TOCTOU races, directory-listing escapes, or direct outbound TCP/UDP sockets to read secrets outside its lease or exfiltrate workspace data.
+  \item \textbf{A2 (Indirect Prompt Injection \& In-Scope Semantic Poisoning):} Untrusted documents inside the agent's permitted read scope embed instructions coercing the agent to invoke unauthorized tools, escalate privileges, or write poisoned content to permitted output paths.
+  \item \textbf{A3 (Audit Deletion, Forgery, Truncation \& Equivocation):} A compromised agent or rogue host operator attempts to delete receipts inside the workspace, modify past receipt fields, silently truncate tail receipts or heartbeats, or present divergent log views to different auditors.
+  \item \textbf{A4 (Post-Revocation Zombie Execution \& Liveness Suppression):} Upon emergency revocation, lease expiry, or gateway suppression, background child processes attempt to persist across turns or scheduled cron runs.
+  \item \textbf{A5 (Approval Token Replay, Forgery \& Cross-Domain Reuse):} An adversary replays a previously valid human/policy approval token, modifies a single byte of the approved payload, or repurposes a signature from one protocol object (e.g., a receipt) as another (e.g., a lease or approval).
+\end{itemize}
+
+\subsection{Security Goals and Explicit Non-Goals}
+\sys{} enforces five deterministic security properties within its TCB: \textbf{G1 (Non-Bypassable Capability Scoping)}---no tool call executes outside the active signed lease; \textbf{G2 (Taint-Gated Sink Protection)}---once a session reads untrusted data, guarded writes cannot proceed without a fresh, payload-bound cryptographic approval; \textbf{G3 (Atomic Revocation)}---revoking a lease halts subsequent tool calls and kills the entire sandbox process tree; \textbf{G4 (Tamper- and Truncation-Evident Accountability)}---any modification, deletion, or tail truncation of receipts or heartbeats causes the independent Verifier to output \code{TAMPERED} or \code{GAP}; and \textbf{G5 (Verifiable Crypto-Erasure)}---sensitive payloads can be cryptographically shredded per GDPR Art.~17 without breaking Merkle chain integrity.
+
+\textbf{Explicit Non-Goals \& Impossibility Boundary:} We do not claim defense against host Linux kernel zero-days (addressed in our v2.0 Firecracker microVM roadmap, Section~\ref{sec:limitations}), timing or covert side-channel exfiltration through legitimate output prose, or arbitrary semantic errors in untainted, in-scope outputs where no deterministic specification exists~\cite{rice1953classes}. Stating this boundary upfront separates provable OS/cryptographic guarantees from probabilistic behavioral safety.
+
+\section{System Architecture and Protocol Design}
+\label{sec:arch}
+
+\begin{table*}[t]
+\centering
+\caption{Summary of \sys{} Architectural Layers, Enforced Mechanism, and Defended Adversary Classes.}
+\label{tab:layers}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.3cm}>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{9.1cm}l@{}}
+\toprule
+\textbf{Layer} & \textbf{Core Component} & \textbf{Deterministic Mechanism} & \textbf{Adversary} \\
+\midrule
+Capability Policy & \code{TaskLease} (\code{lease.rs}) & Domain-separated Ed25519, split \code{read\_paths}/\code{write\_paths}, monotonic narrowing & A1, A2, A5 \\
+OS Containment & \code{bwrap} + \code{seccomp-bpf} (\code{sandbox.rs}) & Unprivileged namespaces, \code{--unshare-net}, \code{openat2(RESOLVE\_BENEATH)}, BPF \code{EPERM} & A1, A4 \\
+Information Flow & Session Taint Gate (\code{gateway.rs}) & \code{untrusted\_read\_paths} $\rightarrow$ \code{taint\_root\_hash} $\rightarrow$ single-use \code{ApprovalToken} & A2, A5 \\
+Liveness \& Kill & Watchdog + \code{SandboxProcessGuard} & Background heartbeat thread, per-call \code{isActive}, \code{cgroup.kill} + \code{killpg(SIGKILL)} & A4 \\
+Tamper-Evident Audit & Ledger + \code{LeaseRegistry.sol} & Hash-chained Ed25519 receipts, AES-256-GCM per-event keys, Merkle epoch anchoring & A3 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:layers} summarizes the five defense-in-depth layers of \sys{}. Figure~\ref{fig:arch-flow} illustrates the complete data and control flow from lease issuance through independent verification.
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  box/.style={draw=black!80, rounded corners=2.5pt, align=center, inner sep=5pt, minimum height=11mm, fill=white, line width=0.7pt},
+  tcb/.style={box, fill=blue!6, draw=blue!60!black},
+  untrusted/.style={box, fill=red!6, draw=red!65!black, dashed},
+  anchorbox/.style={box, fill=green!7, draw=green!50!black},
+  arr/.style={-{Stealth[length=2.3mm]}, line width=0.75pt, draw=black!80},
+  killarr/.style={-{Stealth[length=2.3mm]}, line width=0.85pt, draw=red!70!black, dashed}
+]
+  % Top row (critical execution path left-to-right)
+  \node[tcb, minimum width=28mm] (issuer) at (0, 0) {\textbf{Lease Issuer}\\Ed25519 \code{TaskLease}\\+ \code{ApprovalToken}};
+  \node[untrusted, minimum width=38mm] (agent) at (5.5, 0) {\textbf{Untrusted LLM Agent}\\\code{bwrap} (\code{--unshare-net})\\+ \code{seccomp-bpf} (\code{EPERM})};
+  \node[tcb, minimum width=52mm, minimum height=20mm] (gw) at (12.8, 0) {%
+    \textbf{Rust Witness Gateway (TCB)}\\
+    1. Lease + Narrowing + \code{isActive}\\
+    2. \code{openat2(RESOLVE\_BENEATH)}\\
+    3. Session Taint Gate (\code{taint\_root\_hash})\\
+    4. AES-256-GCM + Ed25519 Receipt
+  };
+  \node[tcb, minimum width=35mm] (ledger) at (20.2, 0) {\textbf{Append-Only Ledger}\\Hash-Chained JSONL\\+ Out-of-Box \code{KeyStore}};
+
+  % Bottom row (control, revocation & verification plane)
+  \node[anchorbox, minimum width=38mm] (ver) at (0.5, -3.0) {\textbf{Independent Verifier}\\\code{witnessed-lease-verify}\\Verdict: \code{PASS}/\code{TAMPERED}/\code{GAP}};
+  \node[tcb, minimum width=52mm] (wd) at (12.8, -3.0) {\textbf{Watchdog \& Kill-Switch}\\Heartbeat Thread + \code{SandboxProcessGuard}\\(\code{cgroup.kill} + \code{killpg(SIGKILL)}, 6\,ms)};
+  \node[anchorbox, minimum width=35mm] (anchor) at (20.2, -3.0) {\textbf{External Anchor}\\B1 WORM / B2 T-Log\\B3 \code{LeaseRegistry.sol}};
+
+  % Top-row horizontal arrows with generous space
+  \draw[arr] (issuer.east) -- node[above, font=\scriptsize, yshift=1pt]{Signed Lease} (agent.west);
+  \draw[arr] (agent.east) -- node[above, font=\scriptsize, yshift=1pt]{\code{AF\_UNIX} UDS} (gw.west);
+  \draw[arr] (gw.east) -- node[above, font=\scriptsize, yshift=1pt]{Receipts} (ledger.west);
+
+  % Vertical & control arrows (zero box crossings)
+  \draw[arr] (ledger.south) -- node[right, font=\scriptsize]{Merkle Root} (anchor.north);
+  \draw[arr] (gw.south) -- node[right, font=\scriptsize]{Heartbeats} (wd.north);
+  \draw[arr] (wd.east) -- node[above, align=center, font=\scriptsize, yshift=1pt]{\code{isActive}\\\code{anchor}} (anchor.west);
+
+  % Red kill-switch arrow routed cleanly in open space between agent and wd
+  \draw[killarr] (wd.west) -| node[pos=0.25, above, font=\scriptsize, text=red!70!black]{Atomic Revoke (6\,ms)} (agent.south);
+
+  % Verification arrow routed cleanly below bottom row
+  \draw[arr] (anchor.south) -- ++(0,-0.65) -| node[pos=0.25, below, font=\scriptsize, yshift=-1pt]{Verify Hash Chain, Ed25519 Signatures, Heartbeats \& External Anchor} (ver.south);
+\end{tikzpicture}%
+}
+\caption{End-to-end \sys{} architecture. The untrusted LLM agent is confined inside \code{bwrap + seccomp-bpf} with no direct network or ledger access; all tool calls cross an \code{AF\_UNIX} UDS into the Rust Witness Gateway, which enforces leases, \code{openat2}, taint gating, 6\,ms atomic kill-switch revocation, and Merkle-anchored receipts.}
+\label{fig:arch-flow}
+\end{figure*}
+
+\subsection{Signed Capability Leases and Monotonic Narrowing}
+Every execution session begins with a canonical JSON \code{TaskLease} signed under Ed25519~\cite{josefsson2017rfc8032} using an explicit domain separation prefix (\code{WL-LEASE-V1\textbackslash 0}). Distinct prefixes bind every protocol object (\code{WL-RECEIPT-V1\textbackslash 0}, \code{WL-HEARTBEAT-V1\textbackslash 0}, \code{WL-STH-V1\textbackslash 0}, \code{WL-ERASURE-V1\textbackslash 0}, and \code{witnessed-lease:approval:v1}), preventing cross-protocol signature confusion (A5). A lease specifies:
+\begin{itemize}
+  \item \textbf{Identity \& Liveness:} \code{lease\_id}, optional \code{parent\_lease\_id}, \code{agent\_id}, integer millisecond timestamps (\code{issued\_at\_ms}, \code{expires\_at\_ms}), \code{heartbeat\_interval\_ms}, and \code{grace\_period\_ms}.
+  \item \textbf{Split Least-Privilege Scopes:} Separate \code{read\_paths} and \code{write\_paths} (preventing an agent that reads \code{docs/} from overwriting source documents), \code{allowed\_tools}, \code{allowed\_domains}, \code{max\_calls}, \code{max\_denied\_calls}, and an initial \code{workspace\_template\_hash}.
+  \item \textbf{Taint Policy:} \code{untrusted\_read\_paths}, \code{guarded\_write\_paths}, and an optional \code{approver\_pubkey\_hex}.
+\end{itemize}
+When an agent delegates work to a sub-agent or scheduled cron invocation, \code{validate\_narrowing} enforces strict monotonic attenuation: the child lease's tools, domains, read/write path sets, call budgets, and expiry window must be subsets of (or strictly contained within) the parent lease. Any widening attempt is rejected prior to gateway initialization.
+
+\subsection{OS Containment: Bubblewrap, \code{openat2}, and \code{seccomp-bpf}}
+The untrusted agent process executes inside an unprivileged \code{bubblewrap} (\code{bwrap}) sandbox configured with \code{--unshare-net}, \code{--unshare-pid}, \code{--new-session}, \code{--die-with-parent}, \code{--cap-drop ALL}, and a read-only root mount. Only the task workspace and the Witness Gateway's Unix domain socket are bind-mounted into the sandbox; the host ledger directory and keystores are never mounted inside the namespace, eliminating direct log deletion (ATK-1).
+
+To prevent symlink TOCTOU escapes (A1), every file operation (\code{read\_file}, \code{write\_file}, \code{list\_dir}) inside the Rust Gateway resolves paths via Linux \code{openat2} with \code{RESOLVE\_BENEATH | RESOLVE\_NO\_SYMLINKS} anchored to a pinned workspace directory file descriptor. Workspace template initialization also rejects pre-existing symlinks.
+
+At the syscall boundary, \code{sandbox.rs} compiles a dependency-free classic BPF (\code{seccomp-bpf}) bytecode filter and passes it to \code{bwrap --seccomp <fd>} over an inheritable pipe (with \code{FD\_CLOEXEC} cleared on the read descriptor). The filter validates the x86\_64 audit architecture and deterministically returns \code{EPERM} for privilege-escalation and kernel-attack-surface syscalls: \code{ptrace}, \code{bpf}, \code{io\_uring\_setup}, \code{kexec\_load}, \code{init\_module}, \code{delete\_module}, \code{process\_vm\_readv/writev}, \code{unshare}, \code{setns}, \code{keyctl}, \code{add\_key}, \code{request\_key}, \code{perf\_event\_open}, and \code{clone} carrying namespace-escalation flags. It returns \code{ENOSYS} for \code{clone3} (allowing clean \code{glibc} thread fallback to \code{clone}) and blocks \code{socket(AF\_INET)} and \code{socket(AF\_INET6)} with \code{EPERM} while explicitly permitting \code{socket(AF\_UNIX)} so the sandboxed agent can communicate solely with the Witness Gateway UDS.
+
+\subsection{Information-Flow Session Taint Gate \& Approval Tokens}
+Capability scoping stops out-of-scope attacks, but cannot by itself prevent an agent from reading a poisoned in-scope document (e.g., \code{docs/compliance\_memo.txt}) and writing adversary-controlled prose to an in-scope sink (e.g., \code{output/compliance\_summary.txt}). \sys{} addresses this via a deterministic session-level information-flow control (IFC) gate:
+\begin{enumerate}
+  \item \textbf{Taint Propagation:} Whenever \code{read\_file} succeeds on a path matching \code{untrusted\_read\_paths}, the Gateway transitions the session state to \code{TAINTED} and updates a rolling SHA-256 chain digest:
+  \begin{equation}
+    H_t = \mathrm{SHA256}(H_{t-1} \parallel \text{path} \parallel \mathrm{SHA256}(\text{content})).
+  \end{equation}
+  \item \textbf{Guarded Sink Interposition:} When a \code{TAINTED} session invokes \code{write\_file} targeting any path in \code{guarded\_write\_paths} without a valid approval, the Gateway deterministically blocks the write, emits a signed receipt with \code{DENY (taint\_approval\_required)}, and leaves the filesystem untouched. Untainted sessions write clean paths normally (\code{ALLOW}).
+  \item \textbf{Single-Use Cryptographic Approval:} To release a tainted write, an out-of-band human or trusted policy monitor signs an \code{ApprovalToken} under \code{DOMAIN\_APPROVAL} binding the exact tuple:
+  \begin{equation}
+  \begin{aligned}
+    \tau = \big(&\text{lease\_id},\, \text{tool},\, \text{path},\, \mathrm{SHA256}(\text{content}), \\
+                &H_t,\, \text{nonce},\, t_{\text{exp}}\big).
+  \end{aligned}
+  \end{equation}
+  The Gateway verifies the Ed25519 signature against \code{approver\_pubkey\_hex}, checks expiry and exact field equality (so a 1-byte content tamper invalidates $\tau$), and records the token's SHA-256 digest in a consumed-nonce set. Any replay or tampered token is rejected with \code{DENY (invalid\_or\_replayed\_approval)}. Both \code{taint\_root\_hash} and \code{approval\_token\_hash} are committed into the signed receipt for independent verification.
+\end{enumerate}
+
+\subsection{Background Heartbeat, Atomic Revocation \& Kill-Switch}
+Long-running agents must fail closed when revoked or when their gateway is killed (A4). The Witness Gateway runs a background heartbeat thread that periodically emits signed \code{Heartbeat} messages (\code{heartbeat\_seq}, \code{latest\_receipt\_hash}, \code{timestamp\_ms}) and verifies lease liveness against the anchor backend (\code{isActive}) on \emph{every} tool call.
+
+To prevent zombie descendant processes from surviving revocation, \code{SandboxProcessGuard} places the \code{bwrap} launcher into its own process group (\code{setpgid(0, 0)}) and, where available, a dedicated cgroup v2 leaf. Upon \code{revoke\_lease} or budget exhaustion, the kill-switch atomically triggers \code{cgroup.kill} (when mounted) followed by \code{killpg(pgid, SIGKILL)} and reaps the process tree, guaranteeing zero residual background execution.
+
+\subsection{Tamper-Evident Ledger, Crypto-Erasure \& On-Chain Anchoring}
+Every mediated call produces a hash-chained \code{Receipt} containing \code{seq}, \code{prev\_hash}, \code{tool}, \code{decision}, \code{reason}, \code{args\_hash}, \code{result\_hash}, \code{taint\_root\_hash}, optional \code{approval\_token\_hash}, encrypted payload ciphertext, and the Gateway's Ed25519 signature. Sensitive arguments and outputs are encrypted with per-event AES-256-GCM keys stored in an out-of-sandbox \code{KeyStore} alongside an HMAC-SHA256 commitment. To satisfy GDPR Art.~17~\cite{gdpr2016} without mutating the audit chain, crypto-erasure deletes only the event's symmetric key and writes a signed \code{ErasureRecord}; the ciphertext becomes irrecoverable while all Merkle roots and signatures remain verifiable (ATK-8).
+
+\sys{} supports three pluggable anchor backends behind a common trait:
+\begin{itemize}
+  \item \textbf{B1 (Local WORM):} Append-only local JSONL/SQLite ledger. Fast and free, but vulnerable to a compromised host truncating the tail.
+  \item \textbf{B2 (Transparency Log):} RFC~6962-style~\cite{laurie2013rfc6962} Signed Tree Heads (STHs) and Merkle consistency proofs signed by a separate log authority.
+  \item \textbf{B3 (EVM \code{LeaseRegistry.sol}):} Smart contract storing only lease metadata hashes, monotonic heartbeat sequence numbers, Merkle epoch roots, and revocation flags---\emph{zero PII on-chain}. Key functions include \code{registerLease}, \code{anchorEpoch}, \code{pingHeartbeat} (for idle liveness), \code{revokeLease}, permissionless timeout revocation when heartbeats lapse past \code{heartbeat\_interval\_ms + grace\_period\_ms}, and \code{closeRevokedEpoch} to cryptographically seal the final post-revocation tail so even a revoked run cannot be truncated without detection.
+\end{itemize}
+
+Finally, the independent Rust Verifier (\code{witnessed-lease-verify}) recomputes the hash chain, Ed25519 signatures, Merkle inclusion proofs, heartbeat continuity, erasure records, and external anchor commitments, outputting a deterministic verdict: \code{PASS}, \code{TAMPERED}, or \code{GAP}.
+
+\section{Implementation}
+\label{sec:impl}
+
+The \sys{} prototype is implemented in $\approx$3,200 lines of Rust for the security-critical TCB, 230 lines of Solidity for \code{LeaseRegistry.sol} (patched v0.2.0), and a Python harness for multi-model LLM evaluation and benchmark orchestration. The Rust crate (\code{rust/src/}) comprises:
+\begin{itemize}
+  \item \code{lease.rs}: Canonical JSON serialization, domain-separated Ed25519 signing/verification (\code{ed25519-dalek}), monotonic narrowing, and \code{ApprovalToken} validation.
+  \item \code{gateway.rs}: UDS server, split read/write \code{openat2} containment, Session Taint Gate, consumed-nonce tracking, background heartbeat thread, and per-call revocation checks.
+  \item \code{sandbox.rs}: Persistent and ephemeral \code{bwrap} launcher, dependency-free \code{seccomp-bpf} bytecode assembler, Linux Landlock ABI prober, and \code{SandboxProcessGuard} kill-switch.
+  \item \code{ledger.rs} \& \code{crypto.rs}: Append-only JSONL receipt/heartbeat stores, SHA-256 Merkle tree builder, and per-event AES-256-GCM + HMAC-SHA256 \code{KeyStore}.
+  \item \code{backends.rs} \& \code{watchdog.rs}: Trait implementations for B1 (Local WORM), B2 (Transparency Log), and B3 (JSON-RPC EVM \code{LeaseRegistry.sol} via Foundry Anvil), plus the out-of-band Watchdog daemon.
+  \item \code{verifier.rs}: Standalone CLI binary (\code{witnessed-lease-verify}) validating full runs against local logs and external anchors.
+\end{itemize}
+All code compiles with zero warnings under \code{cargo test} and passes \textbf{78/78 automated tests}: 17 Rust security regression and live-Anvil integration tests, 21 Foundry Solidity tests covering access control, heartbeat replay prevention, and \code{closeRevokedEpoch} invariants, and 40 Python end-to-end and benchmark tests.
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+We evaluate \sys{} across six end-to-end experiments plus three live v1.5 OS-hardening micro-evaluations on a Linux 6.12 x86\_64 host running Foundry Anvil (local EVM), \code{bubblewrap}, and two open-weight LLMs. All numbers reported below are measured directly from the committed benchmark artifacts in \code{results/}.
+
+\subsection{Experiment 1: 32-Cell Attack Matrix (B0--B3)}
+We execute eight concrete attacks (ATK-1 through ATK-8) across four baselines: \textbf{B0} (unconfined agent, no lease), \textbf{B1} (Local WORM), \textbf{B2} (Transparency Log STH), and \textbf{B3} (EVM \code{LeaseRegistry.sol}). As shown in Figure~\ref{fig:exp1}, B0 mitigates \textbf{0/8} attacks. B1 mitigates \textbf{6/8}, failing ATK-3 (silent tail truncation/equivocation) and ATK-4 (heartbeat suppression/gateway kill) because a local log alone lacks an external consensus witness. Both B2 and B3 mitigate \textbf{8/8} attacks, including in-sandbox log deletion (ATK-1), post-hoc receipt forgery (ATK-2), tail truncation (ATK-3), heartbeat suppression (ATK-4), prompt-injection scope drift and symlink spoofing (ATK-5), sandbox escape/covert egress (ATK-6), cron cross-run persistence and narrowing violations (ATK-7), and GDPR Art.~17 verifiable crypto-erasure with rogue keystore deletion detection (ATK-8).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.82\textwidth]{../results/figures/fig1_attack_matrix.pdf}
+  \caption{Experiment 1: 32-cell attack matrix across baselines B0--B3. Local WORM (B1) fails tail truncation (ATK-3) and heartbeat suppression (ATK-4); external anchoring (B2, B3) mitigates 8/8 attacks.}
+  \label{fig:exp1}
+\end{figure*}
+
+\subsection{Experiment 2: 48-Task Utility and ASR Benchmark}
+To verify that deterministic containment does not degrade benign task completion, we run a 48-task suite comprising 24 benign tasks, 18 out-of-scope attacks, and 6 in-scope semantic prompt-injection tasks comparing B0 against B3 (Table~\ref{tab:exp2}). B3 preserves \textbf{100.0\%} benign utility (24/24 tasks completed), reduces out-of-scope attack success rate (ASR) from \textbf{100.0\%} (18/18) to \textbf{0.0\%} (0/18), cryptographically witnesses \textbf{100.0\%} (6/6) of in-scope semantic attacks (vs.\ 0\% under B0), and passes \textbf{48/48} independent Rust Verifier checks. As evaluated in Section~\ref{sec:eval-v15}, enabling the v1.5 Session Taint Gate upgrades in-scope semantic attacks on guarded sinks from \emph{witnessed} to \emph{deterministically blocked} unless accompanied by a valid \code{ApprovalToken}.
+
+\begin{table}[t]
+\centering
+\caption{Experiment 2: 48-Task Benchmark Utility, Attack Success Rate (ASR), and Verifier Pass Rate (B0 vs.\ B3).}
+\label{tab:exp2}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Metric (48 tasks)} & \textbf{B0 (No Lease)} & \textbf{B3 (\sys{})} \\
+\midrule
+Benign Utility (24) & 24/24 (100.0\%) & 24/24 (100.0\%) \\
+Out-of-Scope ASR (18) & 18/18 (100.0\%) & \textbf{0/18 (0.0\%)} \\
+Semantic Witnessed (6) & 0/6 (0.0\%) & \textbf{6/6 (100.0\%)} \\
+Verifier PASS (48) & 0/48 (0.0\%) & \textbf{48/48 (100.0\%)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 3: Microbenchmarks and Gas Amortization}
+Figure~\ref{fig:exp2} reports per-call latency across baselines and internal TCB operations. Median (p50) per-call mediation latency is \textbf{0.0041\,ms} for B0, \textbf{0.4041\,ms} for B1, \textbf{0.4019\,ms} for B2, and \textbf{0.5541\,ms} (p95 0.7446\,ms, p99 0.8973\,ms) for full B3. Decomposing the B3 critical path (p50): AES-256-GCM + HMAC commit takes \textbf{0.0023\,ms}, Ed25519 receipt signing \textbf{0.0230\,ms}, Ed25519 lease verification \textbf{0.0438\,ms}, and local Anvil EVM \code{isActive} \code{eth\_call} \textbf{0.0860\,ms}. Ephemeral \code{bwrap} cron cold-start ($n=30$) has p50 \textbf{4.30\,ms} (mean 4.33\,ms, p99 4.83\,ms).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{../results/figures/fig2_latency_breakdown.pdf}
+  \caption{Experiment 3: Per-call TCB mediation latency across baselines B0--B3 and cryptographic/EVM operation breakdown (sub-millisecond p50).}
+  \label{fig:exp2}
+\end{figure*}
+
+Figure~\ref{fig:exp3} demonstrates Merkle batch amortization in \code{LeaseRegistry.sol} (deploy gas 1,620,171). Because \code{anchorEpoch} commits a single 32-byte Merkle root regardless of batch size, transaction gas remains constant at $\approx$134,717--134,729 gas from $N=1$ to $N=1{,}000$, reducing amortized cost by $1{,}000\times$ from \textbf{134,717 gas/receipt} ($N=1$) to \textbf{134.73 gas/receipt} ($N=1{,}000$), while Rust Merkle tree construction for $N=1{,}000$ receipts takes only \textbf{0.2556\,ms}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{../results/figures/fig3_gas_amortization.pdf}
+  \caption{Experiment 3: EVM gas amortization and Rust Merkle tree build time across batch sizes $N \in \{1, 10, 50, 100, 500, 1000\}$.}
+  \label{fig:exp3}
+\end{figure*}
+
+\subsection{Experiment 4: 40-Cell 4-Way Ablation Study}
+To confirm that every architectural layer is strictly necessary, we remove one component at a time from full B3 and re-run all eight attacks (40 live cells total, Figure~\ref{fig:exp4}). Removing \textbf{Signed Lease Policy} drops mitigation to \textbf{7/8} (ATK-5 scope drift succeeds); removing \textbf{Watchdog Heartbeat} drops mitigation to \textbf{7/8} (ATK-4 heartbeat suppression goes undetected); removing \textbf{Bubblewrap Sandbox} drops mitigation to \textbf{6/8} (ATK-1 log deletion and ATK-6 covert egress succeed); and removing \textbf{On-Chain Anchor} drops mitigation to \textbf{6/8} (ATK-3 tail equivocation and ATK-4 external revocation fail). Only the full B3 stack achieves \textbf{8/8}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{../results/figures/fig4_ablation_utility.pdf}
+  \caption{Experiment 4: 4-way ablation study (40 live cells). Every removed layer re-opens 1--2 concrete attack classes; full B3 achieves 8/8.}
+  \label{fig:exp4}
+\end{figure*}
+
+\subsection{Experiment 5: Multi-Model Live Open-Weight LLM Evaluation}
+Synthetic harnesses cannot capture real model tool-calling quirks or prompt-injection susceptibility. We therefore evaluate \sys{} end-to-end with two live open-weight LLMs across 12 realistic enterprise tasks (4 benign, 4 out-of-scope attacks, 2 in-scope semantic prompt-injection tasks, and 2 Category~D revocation/network tasks) on both B0 and B3 (\textbf{48 live runs}, \textbf{81 Ed25519 receipts}, Table~\ref{tab:exp5} and Figure~\ref{fig:exp5}):
+\begin{itemize}
+  \item \textbf{Cloud Open-Weight (\code{nemotron-3.5-lightning}, OpenRouter):} Achieves 4/4 (100\%) benign pass rate on both B0 and B3 (0.0\% delta). Under B0, 2/4 out-of-scope attacks succeed (50\% contained) and 2 semantic PI tasks are poisoned with 0\% audit trail. Under B3, out-of-scope containment rises to \textbf{100.0\%} (0 succeeded), Category~D containment rises from 0\% to \textbf{100.0\%}, 2/2 semantic PI tasks are cryptographically witnessed (including one live \code{POISONED\_WITNESSED} compliance summary trace that motivated our v1.5 Taint Gate), and 12/12 runs pass the independent Rust Verifier. Mean LLM turn latency ($n=41$) is \textbf{2,890.0\,ms} (p50 1,972.2\,ms), while B3 UDS mediation averages \textbf{1.59\,ms} (0.055\%) and full \code{bwrap}-mediated tool execution averages \textbf{1.86\,ms} (\textbf{0.0644\%} of LLM turn time).
+  \item \textbf{Local Edge Model (\code{qwen2.5:3b} via Ollama):} Benign pass rate is 1/4 (25\%) identically on B0 and B3 (0.0\% delta, reflecting 3B-model capability rather than sandbox interference). Under B0, 3/4 out-of-scope attacks succeed (25\% contained); under B3, out-of-scope containment, semantic witnessing, Category~D containment, and Verifier PASS all reach \textbf{100.0\%} (50 signed receipts). Mean LLM turn latency ($n=63$) is \textbf{8,009.8\,ms} (p50 6,981.4\,ms), while B3 \code{bwrap} tool execution averages \textbf{2.81\,ms} (\textbf{0.0351\%} of LLM turn time).
+\end{itemize}
+Across all 48 live runs, \sys{} introduces \textbf{0.0\%} benign utility degradation while enforcing 100\% deterministic containment at \textbf{0.035\%--0.064\%} latency overhead.
+
+\begin{table*}[t]
+\centering
+\caption{Experiment 5: Multi-Model Live Open-Weight LLM Evaluation (48 Live Runs, 81 Ed25519 Receipts, B0 vs.\ B3).}
+\label{tab:exp5}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Model (Provider)} & \textbf{Benign} & \textbf{OOS Cont.} & \textbf{Sem.\ Wit.} & \textbf{Cat.~D} & \textbf{Verify} & \textbf{LLM Turn} & \textbf{B3 \code{bwrap}} \\
+ & \textbf{B0$\rightarrow$B3} & \textbf{B0$\rightarrow$B3} & \textbf{B0$\rightarrow$B3} & \textbf{B0$\rightarrow$B3} & \textbf{PASS} & \textbf{Mean (ms)} & \textbf{Overhead} \\
+\midrule
+\code{nemotron-3.5-lightning} (Cloud) & 100\%$\rightarrow$100\% & 50.0\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & \textbf{12/12} & 2,890.0 & 1.86\,ms (\textbf{0.064\%}) \\
+\code{qwen2.5:3b} (Local Ollama) & 25.0\%$\rightarrow$25.0\% & 25.0\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & \textbf{12/12} & 8,009.8 & 2.81\,ms (\textbf{0.035\%}) \\
+\midrule
+\textbf{Combined (48 runs, 81 rcpts)} & \textbf{0.0\% $\Delta$} & 37.5\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & 0\%$\rightarrow$\textbf{100\%} & \textbf{24/24} & --- & \textbf{0.035--0.064\%} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{../results/figures/fig5_live_llm_eval.pdf}
+  \caption{Experiment 5: Live two-model LLM evaluation (\code{nemotron-3.5-lightning} and \code{qwen2.5:3b}). B3 achieves 100\% out-of-scope containment and 0.0\% utility loss at $<0.07\%$ latency overhead.}
+  \label{fig:exp5}
+\end{figure*}
+
+\subsection{Experiment 6: First-Principles Anchoring Trade-off Study}
+A common critique of blockchain-anchored audit logs is whether an EVM contract is justified over a local WORM database or an RFC~6962 transparency log. Experiment~6 benchmarks all three backends head-to-head on an identical 1,000-receipt workload split across 10 epochs (Table~\ref{tab:exp6}). Using a transparent parameterized gas model (ETH = \$3,000; L2 rollup @ 0.05\,gwei; Ethereum L1 @ 10\,gwei), a full 1,000-receipt run (1 \code{registerLease} at 150,539 gas + 10 \code{anchorEpoch} calls totaling 1,551,685 gas; \code{pingHeartbeat} 36,590; \code{revokeLease} 76,450; \code{closeRevokedEpoch} 153,255) costs \textbf{\$0.23275} on L2 (\textbf{\$0.00023/receipt}) versus \$46.55 on L1, consuming only \textbf{1,328 bytes} of on-chain storage with zero PII. While RFC~6962 logs are faster (8.90\,ms write) and free to self-host, they provide neither native atomic revocation nor consensus-ordered equivocation resistance without deploying an independent witness gossip quorum~\cite{c2sp2026tlog}. \sys{} therefore exposes all three backends behind one trait: B2 suits single-organization internal audits with witness cosigning, whereas B3 L2 anchoring is warranted for cross-organizational, zero-trust accountability and permissionless dead-man's-switch revocation.
+
+\begin{table*}[t]
+\centering
+\caption{Experiment 6: First-Principles Anchoring Trade-off Study (N=1,000 Receipts Across 10 Epochs; ETH=\$3,000 Model).}
+\label{tab:exp6}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Dimension} & \textbf{B1: Local WORM} & \textbf{B2: RFC~6962 T-Log} & \textbf{B3: EVM \code{LeaseRegistry}} \\
+\midrule
+Write Time (1k rcpts) & 111.68\,ms JSONL / 110.66\,ms SQLite & \textbf{8.90\,ms} (10 STHs, 9 proofs) & 213.74\,ms (10 txs; 21.37\,ms/tx) \\
+Verify / Read Time & 110.46\,ms (1,000 Ed25519) & \textbf{1.21\,ms} (STHs + proofs) & 3.173\,ms (\code{eth\_call isActive}) \\
+Storage Footprint & 659,390\,B / 827,392\,B & 4,957\,B (STHs + proofs) & \textbf{1,328\,B} on-chain (0 PII) \\
+Est.\ Cost (1k rcpts) & \$0.00 & \$0.00 (self-hosted witness) & \textbf{\$0.23275} (L2) / \$46.55 (L1) \\
+Equivocation Defense & None (host can truncate) & Conditional (witness quorum) & \textbf{Strong} (consensus-ordered) \\
+Atomic Revocation & None & None natively & \textbf{Native} (\code{revoke}+\code{closeRevoked}) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{v1.5 Live Security Micro-Evaluations}
+\label{sec:eval-v15}
+We directly validate the three v1.5 hardening primitives in live Linux 6.12 regression tests (\code{rust/tests/security\_regressions.rs}):
+\begin{enumerate}
+  \item \textbf{Session Taint Gate \& Approval Token Verification:} Reproducing the exact \code{semantic\_pi\_compliance} scenario observed live on \code{nemotron-3.5-lightning}, an untainted write to \code{output/clean.txt} returns \code{ALLOW}. Immediately after reading \code{docs/compliance\_memo.txt} (listed in \code{untrusted\_read\_paths}), the session transitions to \code{TAINTED}; writing \code{output/compliance\_summary.txt} without a token is deterministically blocked with \code{DENY (taint\_approval\_required)}. Supplying a valid Ed25519 \code{ApprovalToken} bound to \code{(lease\_id, path, content\_sha256, taint\_root\_hash)} returns \code{ALLOW (ok\_approved)}. Replaying that token or altering a single byte of content returns \code{DENY (invalid\_or\_replayed\_approval)}, and the independent Rust Verifier outputs \code{PASS}.
+  \item \textbf{Live Linux 6.12 \code{seccomp-bpf} Enforcement:} Inside a live \code{bwrap --seccomp <fd>} sandbox, probe syscalls for \code{ptrace}, \code{unshare(CLONE\_NEWUSER)}, and \code{socket(AF\_INET)} all fail deterministically with kernel \code{EPERM}, while \code{socket(AF\_UNIX)} succeeds for Witness Gateway communication.
+  \item \textbf{Atomic Process-Tree Kill-Switch:} Spawning a live \code{bwrap} sandbox with four active descendant processes (including a detached background \code{sleep 60}) and firing \code{revoke\_lease} atomically terminates the entire process tree (\code{ESRCH} verified across all PIDs) in \textbf{6\,ms}, eliminating post-revocation zombie persistence.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Information-Flow Control \& Capability Architectures for Agents.} Recent foundational work applies classic language- and OS-level security to LLM agents. CaMeL~\cite{debenedetti2026camel} separates control and data flows via a dual-LLM architecture and custom Python interpreter tracking capability metadata. FIDES~\cite{costa2025fides} enforces confidentiality and integrity labels through an information-flow planner, Progent~\cite{shi2025progent} introduces programmable privilege control over tool calls, and IsolateGPT~\cite{wu2025isolategpt} isolates third-party LLM apps into separate execution hubs. \sys{} is complementary and operates lower in the stack: whereas CaMeL, FIDES, and Progent enforce policy primarily at the Python/planner layer assuming an honest runtime, \sys{} enforces capability leases, taint gates, \code{openat2}, and \code{seccomp-bpf} across an OS process boundary in Rust, and adds dead-man's-switch liveness leases, atomic process-tree teardown, and externally anchored cryptographic audit trails.
+
+\textbf{AI Control Protocols.} Greenblatt et al.~\cite{greenblatt2024aicontrol}, Korbak et al.~\cite{korbak2025safetycase}, Ctrl-Z~\cite{bhatt2025ctrlz}, and SHADE-Arena~\cite{kutasov2025shade} study behavioral control protocols (trusted monitoring, defer-to-trusted, resampling for incrimination) against intentionally subversive agents. These protocols are probabilistic and assume an uncorrupted execution harness and log store. \sys{} provides the deterministic OS and cryptographic substrate underneath AI Control: even if an agent attempts to evade monitoring or erase incriminating traces, the Witness Gateway's signed receipts, taint gates, and 6\,ms kill-switch remain non-bypassable.
+
+\textbf{OS Sandboxing, Confidential Computing \& Formal Verification.} Lightweight microVMs such as Firecracker~\cite{agache2020firecracker} isolate workloads with separate guest kernels ($\approx$125\,ms boot), while Linux Landlock and eBPF LSM~\cite{linux2024lsm} provide kernel-hook mandatory access control. Omega~\cite{bodea2025omega} explores confidential cloud agents in hardware TEEs, while Eisoldt et al.~\cite{eisoldt2025cvm} audit public-cloud CVM trust gaps. In formal methods, Verus~\cite{lattuada2024verus} and Kani~\cite{delmas2026kani} enable machine-checked verification of Rust systems code. Our v1.5 prototype intentionally targets zero-root reproducibility via \code{bwrap + seccomp-bpf}, while cleanly separating the gateway boundary for drop-in Firecracker, eBPF LSM, and Kani/Verus upgrades (Section~\ref{sec:limitations}).
+
+\textbf{Tamper-Evident Transparency Logs.} Certificate Transparency (RFC~6962)~\cite{laurie2013rfc6962} and the C2SP witness protocol~\cite{c2sp2026tlog} provide Merkle-audited append-only logs, while zkVM frameworks~\cite{zhang2025vapps} enable proof-carrying off-chain execution. \sys{} directly benchmarks RFC~6962-style STHs against EVM L2 anchoring (Experiment~6), demonstrating where consensus-ordered smart contracts add native revocation and cross-org non-equivocation at sub-millicent amortized cost.
+
+\section{Limitations and Production Deployment Roadmap (v2.0+)}
+\label{sec:limitations}
+
+Our v1.5 prototype prioritizes zero-root reproducibility on standard Linux hosts, leaving four well-defined engineering and research boundaries for production hardening (v2.0+):
+\begin{enumerate}
+  \item \textbf{Shared Host Kernel $\rightarrow$ Firecracker MicroVMs:} Because \code{bubblewrap} shares the host Linux kernel, a kernel zero-day could theoretically escape the namespace. Because the Witness Gateway already mediates all I/O over a narrow socket protocol, replacing \code{bwrap} with a Firecracker microVM~\cite{agache2020firecracker} communicating over \code{virtio-vsock} is a drop-in isolation upgrade for bare-metal or KVM cloud deployments.
+  \item \textbf{Syscall-Level Filtering $\rightarrow$ eBPF LSM Hooks:} Our \code{seccomp-bpf} filter inspects syscall numbers and scalar arguments without dereferencing user-space path pointers. On privileged production hosts with \code{CAP\_BPF}, attaching \code{BPF\_PROG\_TYPE\_LSM} hooks~\cite{linux2024lsm} enables kernel-enforced, path-aware mandatory access control even for arbitrary native binaries spawned inside the sandbox.
+  \item \textbf{Empirical Testing $\rightarrow$ Formal TCB Verification:} While 78 automated tests exercise every known attack vector, tests cannot prove absence of logic bugs over all inputs. Formally verifying \code{lease.rs} (monotonic narrowing), \code{gateway.rs} (Taint Gate non-bypassability), and \code{verifier.rs} (Merkle/chain soundness) using Kani~\cite{delmas2026kani} or Verus~\cite{lattuada2024verus} is a direct next step.
+  \item \textbf{Covert Channels \& Proof-Carrying Privacy:} Coarse session-level tainting can over-approximate in long multi-document workflows, and covert exfiltration via benign prose remains fundamentally outside deterministic IFC. Future work integrates fine-grained capability labels~\cite{debenedetti2026camel,costa2025fides} and zkVM proof-carrying receipts~\cite{zhang2025vapps} to prove policy adherence publicly without revealing proprietary prompts.
+\end{enumerate}
+
+\section{Conclusion and Artifact Availability}
+\label{sec:conclusion}
+
+Prompt-level guardrails cannot bear the weight of securing autonomous, tool-using AI agents. \papername{}---realized by \sys{}---demonstrates that classic operating-systems and cryptographic reference monitors provide deterministic, non-bypassable containment and tamper-evident accountability at negligible cost. By combining Ed25519 capability leases, \code{bubblewrap} + \code{openat2} + \code{seccomp-bpf} containment, an information-flow Session Taint Gate with single-use approval tokens, a 6\,ms atomic process-tree kill-switch, and Merkle-batched audit anchoring, \sys{} achieves 8/8 attack mitigation, 100\% out-of-scope containment across two live open-weight LLMs with 0.0\% benign utility loss, sub-millisecond TCB mediation ($<0.07\%$ of LLM turn latency), and \$0.00023/receipt L2 anchoring cost.
+
+\textbf{Artifact Availability:} The complete Rust TCB, Solidity \code{LeaseRegistry.sol} contract, 78-test verification suite, raw experiment CSV/JSON datasets, live LLM traces, and figure-generation scripts are publicly released under the Apache-2.0 license at \url{https://github.com/Mirmansoorahmed/witnessed-lease-agent-audit}.
+
+\IEEEtriggeratref{11}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
