@@ -1,0 +1,29 @@
+{
+  "title": "Leash & Ledger (Witnessed Lease): OS- and Cryptographically Enforced Containment for Autonomous AI Agents",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Ahmed, Mir Mansoor"
+    }
+  ],
+  "description": "Reference implementation and evaluation artifact for Leash & Ledger (Witnessed Lease), a containment and accountability architecture for autonomous AI agents. Each agent execution epoch is governed by an Ed25519-signed capability lease; tool calls are mediated by an out-of-band Witness Gateway that confines the agent in an unprivileged Linux namespace sandbox with directory-confined path resolution and kernel syscall filtering. A Session Taint Gate requires single-use signed approval tokens before a tainted session may modify guarded outputs, revocation atomically terminates the agent process tree, and every decision is recorded in an append-only hash-chained ledger with Merkle epoch anchoring to an EVM smart-contract registry. The artifact includes the Rust trusted computing base, the Solidity anchor contract, the test suite, the benchmark harness, datasets, live LLM traces, figure-generation scripts, and the paper.",
+  "license": "Apache-2.0",
+  "version": "1.0.0",
+  "access_right": "open",
+  "keywords": [
+    "AI agent security",
+    "reference monitor",
+    "capability leases",
+    "sandbox isolation",
+    "information-flow taint control",
+    "tamper-evident audit",
+    "prompt injection"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/Mirmansoorahmed/leash-and-ledger",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    }
+  ]
+}

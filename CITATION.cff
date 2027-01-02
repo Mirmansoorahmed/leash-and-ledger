@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Leash & Ledger (Witnessed Lease): OS- and Cryptographically Enforced Containment for Autonomous AI Agents"
+type: software
+authors:
+  - given-names: "Mir Mansoor"
+    family-names: "Ahmed"
+    email: "mirmansoor7@gmail.com"
+repository-code: "https://github.com/Mirmansoorahmed/leash-and-ledger"
+url: "https://github.com/Mirmansoorahmed/leash-and-ledger"
+license: Apache-2.0
+version: 1.0.0
+date-released: "2027-01-02"
+keywords:
+  - AI agent security
+  - reference monitor
+  - capability leases
+  - sandbox isolation
+  - information-flow taint control
+  - tamper-evident audit
+  - prompt injection
